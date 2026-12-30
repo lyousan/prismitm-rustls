@@ -1301,3 +1301,500 @@ async fn async_write_real_pending_backpressure_and_normal_control() {
     .await
     .expect("real Pending backpressure test timed out");
 }
+
+// ============================================================================
+// R4 regressions: client & server poll_read must preserve prefix AND errors
+// ============================================================================
+
+#[derive(Clone, Copy)]
+enum ReadFault {
+    ErrorOnce(io::ErrorKind),
+    CorruptTlsRecordOnce,
+}
+
+struct ReadFaultState {
+    armed: bool,
+    saw_data_after_arm: bool,
+    fault: Option<ReadFault>,
+    fault_hits: usize,
+    eof_after_fault: bool,
+}
+
+impl ReadFaultState {
+    fn new() -> Self {
+        Self {
+            armed: false,
+            saw_data_after_arm: false,
+            fault: None,
+            fault_hits: 0,
+            eof_after_fault: false,
+        }
+    }
+
+    fn arm(&mut self, fault: ReadFault) {
+        self.armed = true;
+        self.saw_data_after_arm = false;
+        self.fault = Some(fault);
+        self.fault_hits = 0;
+        self.eof_after_fault = false;
+    }
+}
+
+struct ReadFaultIo<T> {
+    inner: T,
+    state: Arc<Mutex<ReadFaultState>>,
+}
+
+impl<T> ReadFaultIo<T> {
+    fn new(inner: T) -> (Self, Arc<Mutex<ReadFaultState>>) {
+        let state = Arc::new(Mutex::new(ReadFaultState::new()));
+        (
+            Self {
+                inner,
+                state: state.clone(),
+            },
+            state,
+        )
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for ReadFaultIo<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let mut st = self.state.lock().unwrap();
+        if st.eof_after_fault {
+            return Poll::Ready(Ok(()));
+        }
+        if st.armed && st.saw_data_after_arm {
+            if let Some(fault) = st.fault.take() {
+                st.fault_hits += 1;
+                st.eof_after_fault = true;
+                return match fault {
+                    ReadFault::ErrorOnce(kind) => {
+                        Poll::Ready(Err(io::Error::new(kind, "injected transport read fault")))
+                    }
+                    ReadFault::CorruptTlsRecordOnce => {
+                        // Valid TLS 1.3 ApplicationData header (24-byte bogus ciphertext) -> DecryptError.
+                        let mut corrupt = [0xAAu8; 5 + 24];
+                        corrupt[0] = 0x17;
+                        corrupt[1] = 0x03;
+                        corrupt[2] = 0x03;
+                        corrupt[3] = 0x00;
+                        corrupt[4] = 24;
+                        let n = buf.remaining().min(corrupt.len());
+                        buf.put_slice(&corrupt[..n]);
+                        Poll::Ready(Ok(()))
+                    }
+                };
+            }
+        }
+        let armed = st.armed;
+        drop(st);
+
+        let before = buf.filled().len();
+        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if armed && matches!(res, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            self.state
+                .lock()
+                .unwrap()
+                .saw_data_after_arm = true;
+        }
+        res
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for ReadFaultIo<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Establishes a post-handshake TLS pair with both directions warmed up (draining any
+/// post-handshake TLS 1.3 NewSessionTicket messages) and fault injection attached to
+/// either the client or server transport.
+async fn establish_read_fault_client() -> (
+    rustls::tokio::client::TlsStream<ReadFaultIo<tokio::io::DuplexStream>>,
+    Arc<Mutex<ReadFaultState>>,
+    rustls::tokio::server::TlsStream<tokio::io::DuplexStream>,
+) {
+    let client_cfg = make_client_config(active_provider(), KeyType::EcdsaP256, &[&version::TLS13]);
+    let server_cfg = make_server_config(active_provider(), KeyType::EcdsaP256, &[&version::TLS13]);
+    let connector = TlsConnector::from(client_cfg);
+    let acceptor = TlsAcceptor::from(server_cfg);
+
+    let (client_raw, server_raw) = tokio::io::duplex(4096);
+    let (client_io, fault_state) = ReadFaultIo::new(client_raw);
+
+    let (client_res, server_res) = tokio::join!(
+        connector.connect(localhost(), client_io),
+        acceptor.accept(server_raw),
+    );
+    let (mut client_tls, mut server_tls) = (client_res.unwrap(), server_res.unwrap());
+
+    // Warmup exchange to drain any post-handshake tickets cleanly before arming faults.
+    server_tls
+        .write_all(b"w")
+        .await
+        .unwrap();
+    server_tls.flush().await.unwrap();
+    let mut b = [0u8; 1];
+    client_tls
+        .read_exact(&mut b)
+        .await
+        .unwrap();
+    assert_eq!(&b, b"w");
+
+    (client_tls, fault_state, server_tls)
+}
+
+async fn establish_read_fault_server() -> (
+    rustls::tokio::client::TlsStream<tokio::io::DuplexStream>,
+    rustls::tokio::server::TlsStream<ReadFaultIo<tokio::io::DuplexStream>>,
+    Arc<Mutex<ReadFaultState>>,
+) {
+    let client_cfg = make_client_config(active_provider(), KeyType::EcdsaP256, &[&version::TLS13]);
+    let server_cfg = make_server_config(active_provider(), KeyType::EcdsaP256, &[&version::TLS13]);
+    let connector = TlsConnector::from(client_cfg);
+    let acceptor = TlsAcceptor::from(server_cfg);
+
+    let (client_raw, server_raw) = tokio::io::duplex(4096);
+    let (server_io, fault_state) = ReadFaultIo::new(server_raw);
+
+    let (client_res, server_res) = tokio::join!(
+        connector.connect(localhost(), client_raw),
+        acceptor.accept(server_io),
+    );
+    let (mut client_tls, mut server_tls) = (client_res.unwrap(), server_res.unwrap());
+
+    client_tls
+        .write_all(b"w")
+        .await
+        .unwrap();
+    client_tls.flush().await.unwrap();
+    let mut b = [0u8; 1];
+    server_tls
+        .read_exact(&mut b)
+        .await
+        .unwrap();
+    assert_eq!(&b, b"w");
+
+    (client_tls, server_tls, fault_state)
+}
+
+#[tokio::test]
+async fn async_read_client_short_data_then_connection_aborted_preserves_prefix_and_error() {
+    timeout(TEST_TIMEOUT, async {
+        let (mut client_tls, fault_state, mut server_tls) = establish_read_fault_client().await;
+        let prefix = b"client-short-prefix";
+
+        server_tls
+            .write_all(prefix)
+            .await
+            .unwrap();
+        server_tls.flush().await.unwrap();
+        fault_state
+            .lock()
+            .unwrap()
+            .arm(ReadFault::ErrorOnce(io::ErrorKind::ConnectionAborted));
+
+        let mut got = Vec::new();
+        let err = client_tls
+            .read_to_end(&mut got)
+            .await
+            .expect_err("ConnectionAborted after short data must not be reported as clean EOF");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+        assert_eq!(got, prefix);
+        assert_eq!(
+            fault_state.lock().unwrap().fault_hits,
+            1,
+            "ConnectionAborted injection must have fired"
+        );
+    })
+    .await
+    .expect("client ConnectionAborted regression timed out");
+}
+
+#[tokio::test]
+async fn async_read_server_short_data_then_connection_aborted_preserves_prefix_and_error() {
+    timeout(TEST_TIMEOUT, async {
+        let (mut client_tls, mut server_tls, fault_state) = establish_read_fault_server().await;
+        let prefix = b"server-short-prefix";
+
+        client_tls
+            .write_all(prefix)
+            .await
+            .unwrap();
+        client_tls.flush().await.unwrap();
+        fault_state
+            .lock()
+            .unwrap()
+            .arm(ReadFault::ErrorOnce(io::ErrorKind::ConnectionAborted));
+
+        let mut got = Vec::new();
+        let err = server_tls
+            .read_to_end(&mut got)
+            .await
+            .expect_err("ConnectionAborted after short data must not be reported as clean EOF");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+        assert_eq!(got, prefix);
+        assert_eq!(
+            fault_state.lock().unwrap().fault_hits,
+            1,
+            "ConnectionAborted injection must have fired"
+        );
+    })
+    .await
+    .expect("server ConnectionAborted regression timed out");
+}
+
+#[tokio::test]
+async fn async_read_both_sides_short_data_then_one_shot_reset_and_corrupt_record() {
+    timeout(TEST_TIMEOUT, async {
+        // 1. Client: short data followed by one-shot ConnectionReset.
+        {
+            let (mut client_tls, fault_state, mut server_tls) = establish_read_fault_client().await;
+            let prefix = b"client-reset-prefix";
+            server_tls
+                .write_all(prefix)
+                .await
+                .unwrap();
+            server_tls.flush().await.unwrap();
+            fault_state
+                .lock()
+                .unwrap()
+                .arm(ReadFault::ErrorOnce(io::ErrorKind::ConnectionReset));
+
+            let mut got = Vec::new();
+            let err = client_tls
+                .read_to_end(&mut got)
+                .await
+                .expect_err("one-shot ConnectionReset must surface");
+            assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+            assert_eq!(got, prefix);
+            assert_eq!(fault_state.lock().unwrap().fault_hits, 1);
+        }
+
+        // 2. Server: short data followed by one-shot ConnectionReset.
+        {
+            let (mut client_tls, mut server_tls, fault_state) = establish_read_fault_server().await;
+            let prefix = b"server-reset-prefix";
+            client_tls
+                .write_all(prefix)
+                .await
+                .unwrap();
+            client_tls.flush().await.unwrap();
+            fault_state
+                .lock()
+                .unwrap()
+                .arm(ReadFault::ErrorOnce(io::ErrorKind::ConnectionReset));
+
+            let mut got = Vec::new();
+            let err = server_tls
+                .read_to_end(&mut got)
+                .await
+                .expect_err("one-shot ConnectionReset must surface");
+            assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+            assert_eq!(got, prefix);
+            assert_eq!(fault_state.lock().unwrap().fault_hits, 1);
+        }
+
+        // 3. Client: short data followed by corrupt TLS record (InvalidData / DecryptError).
+        {
+            let (mut client_tls, fault_state, mut server_tls) = establish_read_fault_client().await;
+            let prefix = b"client-corrupt-prefix";
+            server_tls
+                .write_all(prefix)
+                .await
+                .unwrap();
+            server_tls.flush().await.unwrap();
+            fault_state
+                .lock()
+                .unwrap()
+                .arm(ReadFault::CorruptTlsRecordOnce);
+
+            let mut got = Vec::new();
+            let err = client_tls
+                .read_to_end(&mut got)
+                .await
+                .expect_err("corrupt TLS record must surface as InvalidData");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(
+                err.get_ref()
+                    .and_then(|e| e.downcast_ref::<Error>())
+                    .is_some(),
+                "expected wrapped rustls::Error"
+            );
+            assert_eq!(got, prefix);
+            assert_eq!(fault_state.lock().unwrap().fault_hits, 1);
+        }
+
+        // 4. Server: short data followed by corrupt TLS record (InvalidData / DecryptError).
+        {
+            let (mut client_tls, mut server_tls, fault_state) = establish_read_fault_server().await;
+            let prefix = b"server-corrupt-prefix";
+            client_tls
+                .write_all(prefix)
+                .await
+                .unwrap();
+            client_tls.flush().await.unwrap();
+            fault_state
+                .lock()
+                .unwrap()
+                .arm(ReadFault::CorruptTlsRecordOnce);
+
+            let mut got = Vec::new();
+            let err = server_tls
+                .read_to_end(&mut got)
+                .await
+                .expect_err("corrupt TLS record must surface as InvalidData");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(
+                err.get_ref()
+                    .and_then(|e| e.downcast_ref::<Error>())
+                    .is_some(),
+                "expected wrapped rustls::Error"
+            );
+            assert_eq!(got, prefix);
+            assert_eq!(fault_state.lock().unwrap().fault_hits, 1);
+        }
+    })
+    .await
+    .expect("co-origin read error regression timed out");
+}
+
+#[tokio::test]
+async fn async_read_both_sides_clean_close_notify_and_true_eof_controls() {
+    timeout(TEST_TIMEOUT, async {
+        // 1. Client & Server clean close_notify after short prefix.
+        {
+            let (mut client_tls, _fault_state, mut server_tls) =
+                establish_read_fault_client().await;
+            server_tls
+                .write_all(b"clean-client-read")
+                .await
+                .unwrap();
+            server_tls.flush().await.unwrap();
+            server_tls.shutdown().await.unwrap();
+
+            let mut got = Vec::new();
+            client_tls
+                .read_to_end(&mut got)
+                .await
+                .unwrap();
+            assert_eq!(got, b"clean-client-read");
+            let mut extra = [0u8; 4];
+            assert_eq!(
+                client_tls
+                    .read(&mut extra)
+                    .await
+                    .unwrap(),
+                0
+            );
+        }
+        {
+            let (mut client_tls, mut server_tls, _fault_state) =
+                establish_read_fault_server().await;
+            client_tls
+                .write_all(b"clean-server-read")
+                .await
+                .unwrap();
+            client_tls.flush().await.unwrap();
+            client_tls.shutdown().await.unwrap();
+
+            let mut got = Vec::new();
+            server_tls
+                .read_to_end(&mut got)
+                .await
+                .unwrap();
+            assert_eq!(got, b"clean-server-read");
+            let mut extra = [0u8; 4];
+            assert_eq!(
+                server_tls
+                    .read(&mut extra)
+                    .await
+                    .unwrap(),
+                0
+            );
+        }
+
+        // 2. Client & Server true transport EOF without close_notify after short prefix.
+        {
+            let (mut client_tls, _fault_state, mut server_tls) =
+                establish_read_fault_client().await;
+            server_tls
+                .write_all(b"unclean-client-read")
+                .await
+                .unwrap();
+            server_tls.flush().await.unwrap();
+            let (raw, _sess) = server_tls.into_inner();
+            drop(raw);
+
+            let mut got = Vec::new();
+            let err = client_tls
+                .read_to_end(&mut got)
+                .await
+                .expect_err("true EOF without close_notify must yield UnexpectedEof");
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+            assert_eq!(got, b"unclean-client-read");
+        }
+        {
+            let (mut client_tls, mut server_tls, _fault_state) =
+                establish_read_fault_server().await;
+            client_tls
+                .write_all(b"unclean-server-read")
+                .await
+                .unwrap();
+            client_tls.flush().await.unwrap();
+            let (raw, _sess) = client_tls.into_inner();
+            drop(raw);
+
+            let mut got = Vec::new();
+            let err = server_tls
+                .read_to_end(&mut got)
+                .await
+                .expect_err("true EOF without close_notify must yield UnexpectedEof");
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+            assert_eq!(got, b"unclean-server-read");
+        }
+
+        // 3. AsyncBufRead (copy_buf) also observes prefix + ConnectionAborted cleanly.
+        {
+            let (mut client_tls, fault_state, mut server_tls) = establish_read_fault_client().await;
+            let prefix = b"bufread-prefix";
+            server_tls
+                .write_all(prefix)
+                .await
+                .unwrap();
+            server_tls.flush().await.unwrap();
+            fault_state
+                .lock()
+                .unwrap()
+                .arm(ReadFault::ErrorOnce(io::ErrorKind::ConnectionAborted));
+
+            let mut got = Vec::new();
+            let err = tokio::io::copy_buf(&mut client_tls, &mut got)
+                .await
+                .expect_err("copy_buf must observe ConnectionAborted after prefix");
+            assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+            assert_eq!(got, prefix);
+            assert_eq!(fault_state.lock().unwrap().fault_hits, 1);
+        }
+    })
+    .await
+    .expect("clean close_notify and true EOF control test timed out");
+}
