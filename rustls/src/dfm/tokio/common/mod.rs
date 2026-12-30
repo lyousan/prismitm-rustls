@@ -278,28 +278,57 @@ where
 
         while pos != buf.len() {
             let mut would_block = false;
+            let mut write_zero = false;
+            let mut drained = false;
 
-            match self.session.writer().write(&buf[pos..]) {
-                Ok(n) => pos += n,
-                Err(err) => return Poll::Ready(Err(err)),
+            let accepted = match self.session.writer().write(&buf[pos..]) {
+                Ok(n) => {
+                    pos += n;
+                    n
+                }
+                Err(err) => {
+                    return if pos > 0 {
+                        Poll::Ready(Ok(pos))
+                    } else {
+                        Poll::Ready(Err(err))
+                    };
+                }
             };
 
             while self.session.wants_write() {
                 match self.write_io(cx) {
-                    Poll::Ready(Ok(0)) | Poll::Pending => {
+                    Poll::Ready(Ok(0)) => {
+                        write_zero = true;
+                        break;
+                    }
+                    Poll::Pending => {
                         would_block = true;
                         break;
                     }
-                    Poll::Ready(Ok(_)) => (),
-                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                    Poll::Ready(Ok(_)) => drained = true,
+                    Poll::Ready(Err(err)) => {
+                        return if pos > 0 {
+                            Poll::Ready(Ok(pos))
+                        } else {
+                            Poll::Ready(Err(err))
+                        };
+                    }
                 }
             }
 
-            return match (pos, would_block) {
-                (0, true) => Poll::Pending,
-                (n, true) => Poll::Ready(Ok(n)),
-                (_, false) => continue,
-            };
+            if write_zero {
+                return Poll::Ready(Ok(pos));
+            }
+            if would_block {
+                return if pos == 0 {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(Ok(pos))
+                };
+            }
+            if accepted == 0 && !drained {
+                return Poll::Ready(Ok(pos));
+            }
         }
 
         Poll::Ready(Ok(pos))
@@ -316,6 +345,8 @@ where
 
         loop {
             let mut would_block = false;
+            let mut write_zero = false;
+            let mut drained = false;
             let written = self
                 .session
                 .writer()
@@ -323,20 +354,37 @@ where
 
             while self.session.wants_write() {
                 match self.write_io(cx) {
-                    Poll::Ready(Ok(0)) | Poll::Pending => {
+                    Poll::Ready(Ok(0)) => {
+                        write_zero = true;
+                        break;
+                    }
+                    Poll::Pending => {
                         would_block = true;
                         break;
                     }
-                    Poll::Ready(Ok(_)) => (),
-                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                    Poll::Ready(Ok(_)) => drained = true,
+                    Poll::Ready(Err(err)) => {
+                        return if written > 0 {
+                            Poll::Ready(Ok(written))
+                        } else {
+                            Poll::Ready(Err(err))
+                        };
+                    }
                 }
             }
 
-            return match (written, would_block) {
-                (0, true) => Poll::Pending,
-                (0, false) => continue,
-                (n, _) => Poll::Ready(Ok(n)),
-            };
+            if written > 0 {
+                return Poll::Ready(Ok(written));
+            }
+            if write_zero {
+                return Poll::Ready(Ok(0));
+            }
+            if would_block {
+                return Poll::Pending;
+            }
+            if !drained {
+                return Poll::Ready(Ok(0));
+            }
         }
     }
 

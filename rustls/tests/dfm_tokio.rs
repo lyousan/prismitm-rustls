@@ -8,9 +8,10 @@
 #![allow(clippy::disallowed_types)]
 
 use core::pin::Pin;
-use core::task::{Context, Poll};
+use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 use std::io::{self, IoSlice};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rustls::crypto::CryptoProvider;
@@ -865,4 +866,438 @@ async fn async_lazy_config_acceptor_inspects_sni_and_completes() {
     })
     .await
     .expect("lazy config acceptor test timed out");
+}
+
+// ============================================================================
+// R3 regressions: post-handshake AsyncWrite zero-progress & real backpressure
+// ============================================================================
+
+#[derive(Default)]
+struct CountingWakeState {
+    wakes: AtomicUsize,
+}
+
+fn counting_waker(state: &Arc<CountingWakeState>) -> Waker {
+    fn clone_raw(ptr: *const ()) -> RawWaker {
+        let arc = unsafe { Arc::from_raw(ptr as *const CountingWakeState) };
+        let cloned = arc.clone();
+        core::mem::forget(arc);
+        RawWaker::new(Arc::into_raw(cloned) as *const (), &VTABLE)
+    }
+    fn wake_raw(ptr: *const ()) {
+        let arc = unsafe { Arc::from_raw(ptr as *const CountingWakeState) };
+        arc.wakes.fetch_add(1, Ordering::SeqCst);
+    }
+    fn wake_by_ref_raw(ptr: *const ()) {
+        let arc = unsafe { Arc::from_raw(ptr as *const CountingWakeState) };
+        arc.wakes.fetch_add(1, Ordering::SeqCst);
+        core::mem::forget(arc);
+    }
+    fn drop_raw(ptr: *const ()) {
+        let _ = unsafe { Arc::from_raw(ptr as *const CountingWakeState) };
+    }
+    static VTABLE: RawWakerVTable =
+        RawWakerVTable::new(clone_raw, wake_raw, wake_by_ref_raw, drop_raw);
+
+    let ptr = Arc::into_raw(state.clone()) as *const ();
+    unsafe { Waker::from_raw(RawWaker::new(ptr, &VTABLE)) }
+}
+
+enum WriteGateMode {
+    PassThrough,
+    LimitedPassThrough(usize),
+    WriteZero,
+    /// Returns `Poll::Pending` and stores the caller's waker without self-waking.
+    PendingGate,
+}
+
+struct WriteGateState {
+    mode: WriteGateMode,
+    write_calls: usize,
+    write_zero_hits: usize,
+    pending_hits: usize,
+    saved_waker: Option<Waker>,
+}
+
+impl WriteGateState {
+    fn new() -> Self {
+        Self {
+            mode: WriteGateMode::PassThrough,
+            write_calls: 0,
+            write_zero_hits: 0,
+            pending_hits: 0,
+            saved_waker: None,
+        }
+    }
+}
+
+struct WriteGatedIo<T> {
+    inner: T,
+    state: Arc<Mutex<WriteGateState>>,
+}
+
+impl<T> WriteGatedIo<T> {
+    fn new(inner: T) -> (Self, Arc<Mutex<WriteGateState>>) {
+        let state = Arc::new(Mutex::new(WriteGateState::new()));
+        (
+            Self {
+                inner,
+                state: state.clone(),
+            },
+            state,
+        )
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for WriteGatedIo<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for WriteGatedIo<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let mut st = self.state.lock().unwrap();
+        st.write_calls += 1;
+        match st.mode {
+            WriteGateMode::PassThrough => {
+                drop(st);
+                Pin::new(&mut self.inner).poll_write(cx, buf)
+            }
+            WriteGateMode::LimitedPassThrough(max_len) => {
+                drop(st);
+                let len = buf.len().min(max_len);
+                Pin::new(&mut self.inner).poll_write(cx, &buf[..len])
+            }
+            WriteGateMode::WriteZero => {
+                st.write_zero_hits += 1;
+                Poll::Ready(Ok(0))
+            }
+            WriteGateMode::PendingGate => {
+                st.pending_hits += 1;
+                st.saved_waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+async fn establish_write_gated_pair() -> (
+    rustls::tokio::client::TlsStream<WriteGatedIo<tokio::io::DuplexStream>>,
+    Arc<Mutex<WriteGateState>>,
+    rustls::tokio::server::TlsStream<tokio::io::DuplexStream>,
+) {
+    let client_cfg = make_client_config(active_provider(), KeyType::EcdsaP256, &[&version::TLS13]);
+    let server_cfg = make_server_config(active_provider(), KeyType::EcdsaP256, &[&version::TLS13]);
+    let connector = TlsConnector::from(client_cfg);
+    let acceptor = TlsAcceptor::from(server_cfg);
+
+    let (client_raw, server_raw) = tokio::io::duplex(4096);
+    let (client_io, gate) = WriteGatedIo::new(client_raw);
+
+    let (client_tls, server_tls) = tokio::join!(
+        connector.connect(localhost(), client_io),
+        acceptor.accept(server_raw),
+    );
+    (client_tls.unwrap(), gate, server_tls.unwrap())
+}
+
+async fn run_full_buffer_write_zero_case(vectored: bool) {
+    let (mut client_tls, gate, mut server_tls) = establish_write_gated_pair().await;
+    assert!(!client_tls.get_ref().1.is_handshaking());
+    client_tls
+        .get_mut()
+        .1
+        .set_buffer_limit(Some(64));
+
+    let wake_state = Arc::new(CountingWakeState::default());
+    let waker = counting_waker(&wake_state);
+    let mut cx = Context::from_waker(&waker);
+
+    // Empty input returns Ready(Ok(0)) without touching transport.
+    let calls_before_empty = gate.lock().unwrap().write_calls;
+    let empty_res = if vectored {
+        let empty_slices = [IoSlice::new(&[]), IoSlice::new(&[])];
+        Pin::new(&mut client_tls).poll_write_vectored(&mut cx, &empty_slices)
+    } else {
+        Pin::new(&mut client_tls).poll_write(&mut cx, &[])
+    };
+    assert!(matches!(empty_res, Poll::Ready(Ok(0))));
+    assert_eq!(gate.lock().unwrap().write_calls, calls_before_empty);
+
+    // Inject underlying Ready(Ok(0)) without registering any waker.
+    gate.lock().unwrap().mode = WriteGateMode::WriteZero;
+
+    let payload = deterministic_payload(128, if vectored { 0x52 } else { 0x41 });
+    // 1) First poll accepts 64 bytes into rustls, then transport returns Ready(Ok(0)).
+    // Must return Ready(Ok(64)) so accepted bytes are neither lost nor duplicated.
+    let first_res = if vectored {
+        let first_slices = [IoSlice::new(&payload[..40]), IoSlice::new(&payload[40..96])];
+        Pin::new(&mut client_tls).poll_write_vectored(&mut cx, &first_slices)
+    } else {
+        Pin::new(&mut client_tls).poll_write(&mut cx, &payload)
+    };
+    match first_res {
+        Poll::Ready(Ok(n)) => assert_eq!(n, 64),
+        other => panic!("expected Ready(Ok(64)) for accepted prefix, got {other:?}"),
+    }
+    assert!(
+        gate.lock().unwrap().write_zero_hits >= 1,
+        "WriteZero injection must hit on first poll"
+    );
+
+    // 2) Buffer is now full (`wants_write() == true`, `writer().write() == Ok(0)`).
+    // Transport returns Ready(Ok(0)) without registering a waker.
+    // Must return Ready(Ok(0)) immediately instead of unregistered Poll::Pending.
+    let hits_before = gate.lock().unwrap().write_zero_hits;
+    let second_res = if vectored {
+        let rem_slices = [IoSlice::new(&payload[64..96]), IoSlice::new(&payload[96..])];
+        Pin::new(&mut client_tls).poll_write_vectored(&mut cx, &rem_slices)
+    } else {
+        Pin::new(&mut client_tls).poll_write(&mut cx, &payload[64..])
+    };
+    match second_res {
+        Poll::Ready(Ok(0)) => {}
+        other => panic!(
+            "full buffer + transport Ready(Ok(0)) ({}) must return Ready(Ok(0)), got {other:?}",
+            if vectored { "vectored" } else { "plain" }
+        ),
+    }
+    assert!(
+        gate.lock().unwrap().write_zero_hits > hits_before,
+        "WriteZero injection must hit on full-buffer poll"
+    );
+    assert_eq!(wake_state.wakes.load(Ordering::SeqCst), 0);
+
+    if !vectored {
+        // AsyncWriteExt::write_all must fail boundedly with WriteZero.
+        let err = client_tls
+            .write_all(&payload[64..])
+            .await
+            .expect_err("write_all on WriteZero transport must fail");
+        assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+    }
+
+    // Re-enable transport and verify exact 64 accepted bytes arrive without loss/duplication.
+    gate.lock().unwrap().mode = WriteGateMode::PassThrough;
+    client_tls.flush().await.unwrap();
+    client_tls.shutdown().await.unwrap();
+
+    let mut received = Vec::new();
+    server_tls
+        .read_to_end(&mut received)
+        .await
+        .unwrap();
+    assert_eq!(received, &payload[..64]);
+}
+
+#[tokio::test]
+async fn async_write_full_buffer_transport_write_zero_plain() {
+    timeout(TEST_TIMEOUT, run_full_buffer_write_zero_case(false))
+        .await
+        .expect("full-buffer plain WriteZero regression timed out");
+}
+
+#[tokio::test]
+async fn async_write_full_buffer_transport_write_zero_vectored() {
+    timeout(TEST_TIMEOUT, run_full_buffer_write_zero_case(true))
+        .await
+        .expect("full-buffer vectored WriteZero regression timed out");
+}
+
+// Independent OS-thread watchdog so an in-poll infinite loop (old R3 behavior)
+// deterministically fails within 500ms instead of hanging the Tokio worker thread.
+async fn run_zero_capacity_watchdog_case(vectored: bool) {
+    let (mut client_tls, _gate, _server_tls) = establish_write_gated_pair().await;
+    assert!(!client_tls.get_ref().1.is_handshaking());
+    assert!(
+        !client_tls.get_ref().1.wants_write(),
+        "post-handshake stream must have no pending TLS records"
+    );
+    client_tls
+        .get_mut()
+        .1
+        .set_buffer_limit(Some(0));
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let wake_state = Arc::new(CountingWakeState::default());
+        let waker = counting_waker(&wake_state);
+        let mut cx = Context::from_waker(&waker);
+        let poll_res = if vectored {
+            let slices = [IoSlice::new(b"abc"), IoSlice::new(b"def")];
+            Pin::new(&mut client_tls).poll_write_vectored(&mut cx, &slices)
+        } else {
+            Pin::new(&mut client_tls).poll_write(&mut cx, b"abcdef")
+        };
+        let _ = tx.send((
+            matches!(poll_res, Poll::Ready(Ok(0))),
+            format!("{poll_res:?}"),
+            wake_state.wakes.load(Ordering::SeqCst),
+        ));
+    });
+
+    let (is_ready_zero, debug_str, wakes) = rx
+        .recv_timeout(Duration::from_millis(500))
+        .unwrap_or_else(|_| {
+            panic!(
+                "watchdog fired: {} hung in infinite loop with zero-capacity buffer limit",
+                if vectored {
+                    "poll_write_vectored"
+                } else {
+                    "poll_write"
+                }
+            )
+        });
+    handle.join().unwrap();
+    assert!(
+        is_ready_zero,
+        "zero-capacity buffer limit must return Ready(Ok(0)), got {debug_str}"
+    );
+    assert_eq!(wakes, 0);
+}
+
+#[tokio::test]
+async fn async_write_zero_capacity_buffer_limit_plain() {
+    run_zero_capacity_watchdog_case(false).await;
+}
+
+#[tokio::test]
+async fn async_write_zero_capacity_buffer_limit_vectored() {
+    run_zero_capacity_watchdog_case(true).await;
+}
+
+#[tokio::test]
+async fn async_write_real_pending_backpressure_and_normal_control() {
+    timeout(TEST_TIMEOUT, async {
+        // Real non-self-waking Pending backpressure for both plain and vectored writes,
+        // plus normal passthrough control verification.
+        for vectored in [false, true] {
+            let (mut client_tls, gate, mut server_tls) = establish_write_gated_pair().await;
+            client_tls
+                .get_mut()
+                .1
+                .set_buffer_limit(Some(64));
+
+            let payload = deterministic_payload(192, if vectored { 0x61 } else { 0x71 });
+            let wake_state = Arc::new(CountingWakeState::default());
+            let waker = counting_waker(&wake_state);
+            let mut cx = Context::from_waker(&waker);
+
+            // Activate real non-self-waking Pending gate.
+            gate.lock().unwrap().mode = WriteGateMode::PendingGate;
+
+            // 1) First poll accepts 64 bytes into rustls, then transport returns Pending.
+            let n1 = if vectored {
+                let slices = [IoSlice::new(&payload[..30]), IoSlice::new(&payload[30..96])];
+                match Pin::new(&mut client_tls).poll_write_vectored(&mut cx, &slices) {
+                    Poll::Ready(Ok(n)) => n,
+                    other => panic!("expected Ready(Ok(64)), got {other:?}"),
+                }
+            } else {
+                match Pin::new(&mut client_tls).poll_write(&mut cx, &payload) {
+                    Poll::Ready(Ok(n)) => n,
+                    other => panic!("expected Ready(Ok(64)), got {other:?}"),
+                }
+            };
+            assert_eq!(n1, 64);
+            assert_eq!(wake_state.wakes.load(Ordering::SeqCst), 0);
+
+            // 2) Buffer is now full; next poll must return genuine Poll::Pending
+            // with waker registered by transport and ZERO self-wakes.
+            let pending_before = gate.lock().unwrap().pending_hits;
+            let poll2 = if vectored {
+                let slices = [
+                    IoSlice::new(&payload[64..128]),
+                    IoSlice::new(&payload[128..]),
+                ];
+                Pin::new(&mut client_tls).poll_write_vectored(&mut cx, &slices)
+            } else {
+                Pin::new(&mut client_tls).poll_write(&mut cx, &payload[64..])
+            };
+            assert!(
+                matches!(poll2, Poll::Pending),
+                "real backpressure must return Poll::Pending, got {poll2:?}"
+            );
+            assert!(gate.lock().unwrap().pending_hits > pending_before);
+            assert_eq!(
+                wake_state.wakes.load(Ordering::SeqCst),
+                0,
+                "Pending backpressure must not busy-spin via self-wakeup"
+            );
+
+            // 3) External readiness signal releases the gate with short transport writes (19 B)
+            // and invokes the stored waker.
+            let saved_waker = {
+                let mut st = gate.lock().unwrap();
+                st.mode = WriteGateMode::LimitedPassThrough(19);
+                st.saved_waker
+                    .take()
+                    .expect("transport must have stored waker")
+            };
+            saved_waker.wake();
+            assert_eq!(wake_state.wakes.load(Ordering::SeqCst), 1);
+
+            // 4) Drive remaining payload + normal control tail through the stream and verify
+            // exact byte integrity on the server side (no loss, no duplication).
+            let mut offset = n1;
+            while offset < payload.len() {
+                let n = if vectored {
+                    let mid = (offset + 37).min(payload.len());
+                    let slices = [
+                        IoSlice::new(&payload[offset..mid]),
+                        IoSlice::new(&payload[mid..]),
+                    ];
+                    client_tls
+                        .write_vectored(&slices)
+                        .await
+                        .unwrap()
+                } else {
+                    client_tls
+                        .write(&payload[offset..])
+                        .await
+                        .unwrap()
+                };
+                assert!(n > 0);
+                offset += n;
+            }
+
+            // Normal control write with full passthrough.
+            gate.lock().unwrap().mode = WriteGateMode::PassThrough;
+            let control_tail = b"-normal-control-tail";
+            client_tls
+                .write_all(control_tail)
+                .await
+                .unwrap();
+            client_tls.flush().await.unwrap();
+            client_tls.shutdown().await.unwrap();
+
+            let mut expected = payload.clone();
+            expected.extend_from_slice(control_tail);
+            let mut received = Vec::new();
+            server_tls
+                .read_to_end(&mut received)
+                .await
+                .unwrap();
+            assert_eq!(received, expected);
+        }
+    })
+    .await
+    .expect("real Pending backpressure test timed out");
 }
