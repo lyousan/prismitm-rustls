@@ -5522,6 +5522,105 @@ mod l1_tests {
     }
 
     #[test]
+    fn r15_default_provider_advertises_obsolete_kyber_drafts_in_exact_order() {
+        // Under the default provider, both IANA-registered obsolete Kyber drafts:
+        // - 0x6399 (IANA 25497, X25519Kyber768Draft00)
+        // - 0x639a (IANA 25498, SecP256r1Kyber768Draft00)
+        // MUST be accepted as advertise-only in `supported_groups` (with normal X25519 key_share)
+        // and emitted on wire in the exact configured group order.
+        let cases: &[(&str, &[NamedGroup])] = &[
+            (
+                "0x6399 alone",
+                &[NamedGroup::Unknown(0x6399), NamedGroup::X25519],
+            ),
+            (
+                "0x639a alone",
+                &[NamedGroup::Unknown(0x639a), NamedGroup::X25519],
+            ),
+            (
+                "both 0x6399 and 0x639a interleaved",
+                &[
+                    NamedGroup::Unknown(0x6399),
+                    NamedGroup::X25519,
+                    NamedGroup::Unknown(0x639a),
+                    NamedGroup::secp256r1,
+                ],
+            ),
+        ];
+
+        for (label, groups) in cases {
+            let mut p = minimal_tls13_dfm_profile();
+            p.extensions[1] = DfmExtensionTemplate::SupportedGroups(
+                groups
+                    .iter()
+                    .copied()
+                    .map(DfmNamedGroupEntry::Group)
+                    .collect(),
+            );
+            p.extensions[3] =
+                DfmExtensionTemplate::KeyShare(vec![DfmKeyShareEntry::Group(NamedGroup::X25519)]);
+
+            let cfg = make_dfm_client_config(default_provider(), &[&version::TLS13], p, Vec::new());
+            let mut client = ClientConnection::new(cfg, ServerName::try_from("localhost").unwrap())
+                .unwrap_or_else(|e| {
+                    panic!("default provider must allow advertise-only {label}, got {e:?}")
+                });
+
+            let mut ch1_wire = Vec::new();
+            client.write_tls(&mut ch1_wire).unwrap();
+            let ch1 = parse_raw_client_hello(&ch1_wire);
+
+            let expected_wire: Vec<u16> = groups
+                .iter()
+                .copied()
+                .map(u16::from)
+                .collect();
+            assert_eq!(
+                ch1.supported_groups(),
+                Some(expected_wire),
+                "CH1 wire supported_groups must preserve exact order for {label}"
+            );
+            let ks_groups: Vec<u16> = ch1
+                .key_shares()
+                .unwrap()
+                .into_iter()
+                .map(|(g, _)| g)
+                .collect();
+            assert_eq!(
+                ks_groups,
+                vec![u16::from(NamedGroup::X25519)],
+                "CH1 key_share must contain only active X25519 for {label}"
+            );
+        }
+
+        // Preserve existing advertise-only group classifications alongside 0x639a.
+        for adv in [
+            NamedGroup::secp521r1,
+            NamedGroup::Unknown(0x6399),
+            NamedGroup::Unknown(0x639a),
+            NamedGroup::Unknown(0xfe30),
+            NamedGroup::Unknown(0xfe31),
+            NamedGroup::Unknown(0xfe32),
+        ] {
+            assert!(
+                crate::dfm::is_advertise_only_named_group(adv),
+                "{adv:?} must remain advertise-only"
+            );
+        }
+        for active in [
+            NamedGroup::X25519,
+            NamedGroup::secp256r1,
+            NamedGroup::secp384r1,
+            NamedGroup::X25519MLKEM768,
+        ] {
+            assert!(
+                !crate::dfm::is_advertise_only_named_group(active),
+                "{active:?} must not be advertise-only"
+            );
+        }
+    }
+
+    #[test]
     fn r15_advertise_only_policy_precedes_custom_crypto_provider() {
         #[derive(Debug)]
         struct CountingAdvertiseOnlyKxGroup {
@@ -5552,15 +5651,22 @@ mod l1_tests {
             group: NamedGroup::Unknown(0x6399),
             starts: AtomicUsize::new(0),
         };
+        static P256_KYBER_OLD_GROUP: CountingAdvertiseOnlyKxGroup = CountingAdvertiseOnlyKxGroup {
+            group: NamedGroup::Unknown(0x639a),
+            starts: AtomicUsize::new(0),
+        };
         P521_GROUP
             .starts
             .store(0, Ordering::SeqCst);
         KYBER_OLD_GROUP
             .starts
             .store(0, Ordering::SeqCst);
+        P256_KYBER_OLD_GROUP
+            .starts
+            .store(0, Ordering::SeqCst);
 
-        // Build a custom CryptoProvider that advertises P-521, obsolete Kyber 0x6399, AND
-        // static RSA 0x009c as if they were supported by the provider.
+        // Build a custom CryptoProvider that advertises P-521, obsolete Kyber 0x6399 (IANA 25497),
+        // obsolete Kyber 0x639a (IANA 25498), AND static RSA 0x009c as if they were supported.
         let crate::SupportedCipherSuite::Tls12(base_tls12) =
             crate::crypto::ring::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
         else {
@@ -5586,12 +5692,21 @@ mod l1_tests {
             .kx_groups
             .push(&KYBER_OLD_GROUP);
         custom_provider
+            .kx_groups
+            .push(&P256_KYBER_OLD_GROUP);
+        custom_provider
             .cipher_suites
             .push(crate::SupportedCipherSuite::Tls12(custom_rsa_suite));
 
-        // 1. CH1 explicitly requesting KeyShare([P-521]) or KeyShare([0x6399]) MUST be rejected
+        let advertise_only_groups = [
+            NamedGroup::secp521r1,
+            NamedGroup::Unknown(0x6399),
+            NamedGroup::Unknown(0x639a),
+        ];
+
+        // 1. CH1 explicitly requesting KeyShare for P-521, 0x6399, or 0x639a MUST be rejected
         //    at ClientConnection::new with 0 start() calls.
-        for adv_group in [NamedGroup::secp521r1, NamedGroup::Unknown(0x6399)] {
+        for adv_group in advertise_only_groups {
             let mut p = minimal_tls13_dfm_profile();
             p.extensions[1] = DfmExtensionTemplate::SupportedGroups(vec![
                 DfmNamedGroupEntry::Group(NamedGroup::X25519),
@@ -5603,12 +5718,10 @@ mod l1_tests {
             ]);
             let cfg =
                 make_dfm_client_config(custom_provider.clone(), &[&version::TLS13], p, Vec::new());
+            let err = ClientConnection::new(cfg, ServerName::try_from("localhost").unwrap()).err();
             assert!(
-                matches!(
-                    ClientConnection::new(cfg, ServerName::try_from("localhost").unwrap()).err(),
-                    Some(Error::Dfm(DfmError::InvalidProfile(_)))
-                ),
-                "KeyShare for advertise-only {adv_group:?} must be rejected before send"
+                matches!(err, Some(Error::Dfm(DfmError::InvalidProfile(_)))),
+                "KeyShare for advertise-only {adv_group:?} must be rejected before send, got {err:?}"
             );
         }
         assert_eq!(P521_GROUP.starts.load(Ordering::SeqCst), 0);
@@ -5618,14 +5731,21 @@ mod l1_tests {
                 .load(Ordering::SeqCst),
             0
         );
+        assert_eq!(
+            P256_KYBER_OLD_GROUP
+                .starts
+                .load(Ordering::SeqCst),
+            0
+        );
 
-        // 2. CH1 advertising P-521 & 0x6399 in supported_groups (with only X25519 key_share):
-        //    both appear on wire, and HRR selecting either MUST fail closed with 0 start() calls.
+        // 2. CH1 advertising P-521, 0x6399 & 0x639a in supported_groups (with only X25519 key_share):
+        //    all appear on wire in exact order, and HRR selecting any MUST fail closed with 0 start() calls.
         let mut hrr_profile = minimal_tls13_dfm_profile();
         hrr_profile.extensions[1] = DfmExtensionTemplate::SupportedGroups(vec![
             DfmNamedGroupEntry::Group(NamedGroup::X25519),
             DfmNamedGroupEntry::Group(NamedGroup::secp521r1),
             DfmNamedGroupEntry::Group(NamedGroup::Unknown(0x6399)),
+            DfmNamedGroupEntry::Group(NamedGroup::Unknown(0x639a)),
         ]);
         let hrr_cfg = make_dfm_client_config(
             custom_provider.clone(),
@@ -5633,7 +5753,7 @@ mod l1_tests {
             hrr_profile,
             Vec::new(),
         );
-        for adv_group in [NamedGroup::secp521r1, NamedGroup::Unknown(0x6399)] {
+        for adv_group in advertise_only_groups {
             let mut client =
                 ClientConnection::new(hrr_cfg.clone(), ServerName::try_from("localhost").unwrap())
                     .unwrap();
@@ -5685,9 +5805,15 @@ mod l1_tests {
                 .load(Ordering::SeqCst),
             0
         );
+        assert_eq!(
+            P256_KYBER_OLD_GROUP
+                .starts
+                .load(Ordering::SeqCst),
+            0
+        );
 
-        // 3. TLS 1.2 SKE selecting advertised P-521 under custom provider MUST reject with
-        //    SelectedUnofferedKxGroup and 0 start() calls.
+        // 3. TLS 1.2 SKE selecting advertised P-521, 0x6399, or 0x639a under custom provider MUST
+        //    reject with SelectedUnofferedKxGroup and 0 start() calls.
         {
             #[derive(Debug)]
             struct AcceptAllVerifier;
@@ -5734,6 +5860,8 @@ mod l1_tests {
                     DfmExtensionTemplate::SupportedGroups(vec![
                         DfmNamedGroupEntry::Group(NamedGroup::X25519),
                         DfmNamedGroupEntry::Group(NamedGroup::secp521r1),
+                        DfmNamedGroupEntry::Group(NamedGroup::Unknown(0x6399)),
+                        DfmNamedGroupEntry::Group(NamedGroup::Unknown(0x639a)),
                     ]),
                     DfmExtensionTemplate::EcPointFormats(vec![ECPointFormat::Uncompressed]),
                     DfmExtensionTemplate::SignatureAlgorithms(vec![
@@ -5748,79 +5876,98 @@ mod l1_tests {
                 .with_custom_certificate_verifier(Arc::new(AcceptAllVerifier))
                 .with_no_client_auth();
             cfg12.dfm_profile = Some(Arc::new(tls12_p));
-            let mut client =
-                ClientConnection::new(Arc::new(cfg12), ServerName::try_from("localhost").unwrap())
-                    .unwrap();
-            let mut w = Vec::new();
-            client.write_tls(&mut w).unwrap();
+            let cfg12 = Arc::new(cfg12);
 
-            let sh = Message {
-                version: ProtocolVersion::TLSv1_2,
-                payload: MessagePayload::handshake(HandshakeMessagePayload(
-                    HandshakePayload::ServerHello(ServerHelloPayload {
-                        random: Random([0x12; 32]),
-                        compression_method: Compression::Null,
-                        cipher_suite: CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-                        legacy_version: ProtocolVersion::TLSv1_2,
-                        session_id: SessionId::empty(),
-                        extensions: Box::new(ServerExtensions {
-                            extended_master_secret_ack: Some(()),
-                            ..ServerExtensions::default()
-                        }),
-                    }),
-                )),
-            };
-            let cert = Message {
-                version: ProtocolVersion::TLSv1_2,
-                payload: MessagePayload::handshake(HandshakeMessagePayload(
-                    HandshakePayload::Certificate(CertificateChain(vec![CertificateDer::from(
-                        &b"dummy"[..],
-                    )])),
-                )),
-            };
-            let ske = Message {
-                version: ProtocolVersion::TLSv1_2,
-                payload: MessagePayload::handshake(HandshakeMessagePayload(
-                    HandshakePayload::ServerKeyExchange(ServerKeyExchangePayload::Known(
-                        ServerKeyExchange {
-                            dss: DigitallySignedStruct::new(
-                                SignatureScheme::ECDSA_NISTP256_SHA256,
-                                vec![0xaa; 64],
-                            ),
-                            params: ServerKeyExchangeParams::Ecdh(ServerEcdhParams {
-                                curve_params: EcParameters {
-                                    curve_type: ECCurveType::NamedCurve,
-                                    named_group: NamedGroup::secp521r1,
-                                },
-                                public: PayloadU8::new(vec![0x04; 133]),
+            for adv_group in advertise_only_groups {
+                let mut client = ClientConnection::new(
+                    cfg12.clone(),
+                    ServerName::try_from("localhost").unwrap(),
+                )
+                .unwrap();
+                let mut w = Vec::new();
+                client.write_tls(&mut w).unwrap();
+
+                let sh = Message {
+                    version: ProtocolVersion::TLSv1_2,
+                    payload: MessagePayload::handshake(HandshakeMessagePayload(
+                        HandshakePayload::ServerHello(ServerHelloPayload {
+                            random: Random([0x12; 32]),
+                            compression_method: Compression::Null,
+                            cipher_suite: CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                            legacy_version: ProtocolVersion::TLSv1_2,
+                            session_id: SessionId::empty(),
+                            extensions: Box::new(ServerExtensions {
+                                extended_master_secret_ack: Some(()),
+                                ..ServerExtensions::default()
                             }),
-                        },
+                        }),
                     )),
-                )),
-            };
-            let done = Message {
-                version: ProtocolVersion::TLSv1_2,
-                payload: MessagePayload::handshake(HandshakeMessagePayload(
-                    HandshakePayload::ServerHelloDone,
-                )),
-            };
-            let mut err = Ok(());
-            for msg in [sh, cert, ske, done] {
-                client
-                    .read_tls(&mut msg.into_wire_bytes().as_slice())
-                    .unwrap();
-                if let Err(e) = client.process_new_packets() {
-                    err = Err(e);
-                    break;
+                };
+                let cert = Message {
+                    version: ProtocolVersion::TLSv1_2,
+                    payload: MessagePayload::handshake(HandshakeMessagePayload(
+                        HandshakePayload::Certificate(CertificateChain(vec![
+                            CertificateDer::from(&b"dummy"[..]),
+                        ])),
+                    )),
+                };
+                let ske = Message {
+                    version: ProtocolVersion::TLSv1_2,
+                    payload: MessagePayload::handshake(HandshakeMessagePayload(
+                        HandshakePayload::ServerKeyExchange(ServerKeyExchangePayload::Known(
+                            ServerKeyExchange {
+                                dss: DigitallySignedStruct::new(
+                                    SignatureScheme::ECDSA_NISTP256_SHA256,
+                                    vec![0xaa; 64],
+                                ),
+                                params: ServerKeyExchangeParams::Ecdh(ServerEcdhParams {
+                                    curve_params: EcParameters {
+                                        curve_type: ECCurveType::NamedCurve,
+                                        named_group: adv_group,
+                                    },
+                                    public: PayloadU8::new(vec![0x04; 133]),
+                                }),
+                            },
+                        )),
+                    )),
+                };
+                let done = Message {
+                    version: ProtocolVersion::TLSv1_2,
+                    payload: MessagePayload::handshake(HandshakeMessagePayload(
+                        HandshakePayload::ServerHelloDone,
+                    )),
+                };
+                let mut err = Ok(());
+                for msg in [sh, cert, ske, done] {
+                    client
+                        .read_tls(&mut msg.into_wire_bytes().as_slice())
+                        .unwrap();
+                    if let Err(e) = client.process_new_packets() {
+                        err = Err(e);
+                        break;
+                    }
                 }
+                assert_eq!(
+                    err,
+                    Err(Error::PeerMisbehaved(
+                        PeerMisbehaved::SelectedUnofferedKxGroup
+                    )),
+                    "TLS 1.2 SKE selecting advertise-only {adv_group:?} must be rejected under custom provider"
+                );
             }
-            assert_eq!(
-                err,
-                Err(Error::PeerMisbehaved(
-                    PeerMisbehaved::SelectedUnofferedKxGroup
-                ))
-            );
             assert_eq!(P521_GROUP.starts.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                KYBER_OLD_GROUP
+                    .starts
+                    .load(Ordering::SeqCst),
+                0
+            );
+            assert_eq!(
+                P256_KYBER_OLD_GROUP
+                    .starts
+                    .load(Ordering::SeqCst),
+                0
+            );
         }
 
         // 4. Custom provider registering advertise-only static RSA 0x009c:

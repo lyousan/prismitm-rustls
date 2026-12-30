@@ -83,11 +83,11 @@ pub fn is_advertise_only_cipher_suite(suite: CipherSuite) -> bool {
 /// (`P-521`, obsolete Kyber drafts, etc.).
 ///
 /// ponytail: `secp521r1` (`0x0019`), `X448` (`0x001e`), and deprecated Kyber
-/// drafts (`0x6399`, `0xfe30`–`0xfe32`) are not implemented in the pure-Rust
-/// `ring` + `libcrux-ml-kem` provider and remain advertise-only (fail-closed if
-/// selected by SH/HRR/SKE). Upgrade condition: add real `SupportedKxGroup`
-/// implementations if public-web telemetry shows active negotiation requiring
-/// `P-521` or `secp256r1MLKEM768`.
+/// drafts (`0x6399`, `0x639a`, `0xfe30`–`0xfe32`) are not implemented in the
+/// pure-Rust `ring` + `libcrux-ml-kem` provider and remain advertise-only
+/// (fail-closed if selected by SH/HRR/SKE). Upgrade condition: add real
+/// `SupportedKxGroup` implementations if public-web telemetry shows active
+/// negotiation requiring `P-521` or `secp256r1MLKEM768`.
 pub fn is_advertise_only_named_group(group: NamedGroup) -> bool {
     matches!(
         u16::from(group),
@@ -101,9 +101,10 @@ pub fn is_advertise_only_named_group(group: NamedGroup) -> bool {
             | 0x0102 // FFDHE4096
             | 0x0103 // FFDHE6144
             | 0x0104 // FFDHE8192
-            | 0x6399 // X25519Kyber768Draft00
+            | 0x6399 // X25519Kyber768Draft00 (IANA 25497)
+            | 0x639a // SecP256r1Kyber768Draft00 (IANA 25498)
             | 0xfe30 // Obsolete Kyber draft
-            | 0xfe31 // P256Kyber768Draft00 / obsolete Kyber draft
+            | 0xfe31 // Obsolete Kyber draft
             | 0xfe32 // Obsolete Kyber draft
     )
 }
