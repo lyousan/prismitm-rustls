@@ -65,9 +65,15 @@ static DISALLOWED_TLS13_EXTS: &[ExtensionType] = &[
     ExtensionType::ExtendedMasterSecret,
 ];
 
+// PRISMITM-DFM: Type-safe representation of offered TLS 1.3 key share(s) without expect/unwrap (R11).
+pub(super) enum OfferedKeyShares {
+    Single(Box<dyn ActiveKeyExchange>),
+    #[cfg(feature = "dfm")]
+    Dfm(Vec<Box<dyn ActiveKeyExchange>>),
+}
+
 /// `early_data_key_schedule` is `Some` if we sent the
 /// "early_data" extension to the server.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn handle_server_hello(
     cx: &mut ClientContext<'_>,
     server_hello: &ServerHelloPayload,
@@ -75,13 +81,18 @@ pub(super) fn handle_server_hello(
     suite: &'static Tls13CipherSuite,
     mut transcript: HandshakeHash,
     early_data_key_schedule: Option<KeyScheduleEarly>,
-    our_key_share: Option<Box<dyn ActiveKeyExchange>>,
-    #[cfg(feature = "dfm")] dfm_key_shares: Vec<Box<dyn ActiveKeyExchange>>,
+    // PRISMITM-DFM: Accepts single non-DFM key share or DFM multi-share list (R11).
+    our_key_shares: OfferedKeyShares,
     server_hello_msg: &Message<'_>,
     ech_state: Option<EchState>,
     input: ClientHelloInput,
 ) -> hs::NextStateOrError<'static> {
-    validate_server_hello(cx.common, server_hello)?;
+    // PRISMITM-DFM: Scope unknown_extensions rejection strictly to active DfmProfile connections (R10).
+    #[cfg(feature = "dfm")]
+    let dfm_active = input.config.dfm_profile.is_some();
+    #[cfg(not(feature = "dfm"))]
+    let dfm_active = false;
+    validate_server_hello(cx.common, server_hello, dfm_active)?;
 
     // PRISMITM-DFM: Enforce RFC 8446 §4.1.3 legacy_session_id_echo check in DFM mode.
     #[cfg(feature = "dfm")]
@@ -119,46 +130,32 @@ pub(super) fn handle_server_hello(
         _ => None,
     };
 
-    // PRISMITM-DFM: Bind ServerHello key_share strictly to an active share actually sent in CH1/CH2.
-    let our_key_share = {
+    // PRISMITM-DFM: Bind ServerHello key_share strictly to an active share actually sent in CH1/CH2 (R11).
+    let our_key_share = match our_key_shares {
         #[cfg(feature = "dfm")]
-        let is_dfm = config.dfm_profile.is_some();
-        #[cfg(not(feature = "dfm"))]
-        let is_dfm = false;
-
-        if is_dfm {
-            #[cfg(feature = "dfm")]
-            {
-                let Some(matched) = dfm_key_shares
-                    .into_iter()
-                    .find(|akx| akx.group() == their_key_share.group)
-                else {
-                    return Err(cx.common.send_fatal_alert(
-                        AlertDescription::IllegalParameter,
-                        PeerMisbehaved::WrongGroupForKeyShare,
-                    ));
-                };
-                let Some(actual_skxg) =
-                    config.find_kx_group(their_key_share.group, ProtocolVersion::TLSv1_3)
-                else {
-                    return Err(cx.common.send_fatal_alert(
-                        AlertDescription::IllegalParameter,
-                        PeerMisbehaved::WrongGroupForKeyShare,
-                    ));
-                };
-                cx.common.kx_state = KxState::Start(actual_skxg);
-                KeyExchangeChoice::Whole(matched)
-            }
-            #[cfg(not(feature = "dfm"))]
-            unreachable!()
-        } else {
-            KeyExchangeChoice::new(
-                &config,
-                cx,
-                our_key_share.expect("key_share must be present for TLS 1.3"),
-                their_key_share,
-            )
-            .map_err(|_| {
+        OfferedKeyShares::Dfm(dfm_key_shares) => {
+            let Some(matched) = dfm_key_shares
+                .into_iter()
+                .find(|akx| akx.group() == their_key_share.group)
+            else {
+                return Err(cx.common.send_fatal_alert(
+                    AlertDescription::IllegalParameter,
+                    PeerMisbehaved::WrongGroupForKeyShare,
+                ));
+            };
+            let Some(actual_skxg) =
+                config.find_kx_group(their_key_share.group, ProtocolVersion::TLSv1_3)
+            else {
+                return Err(cx.common.send_fatal_alert(
+                    AlertDescription::IllegalParameter,
+                    PeerMisbehaved::WrongGroupForKeyShare,
+                ));
+            };
+            cx.common.kx_state = KxState::Start(actual_skxg);
+            KeyExchangeChoice::Whole(matched)
+        }
+        OfferedKeyShares::Single(our_key_share) => {
+            KeyExchangeChoice::new(&config, cx, our_key_share, their_key_share).map_err(|_| {
                 cx.common.send_fatal_alert(
                     AlertDescription::IllegalParameter,
                     PeerMisbehaved::WrongGroupForKeyShare,
@@ -353,13 +350,16 @@ impl KeyExchangeChoice {
 fn validate_server_hello(
     common: &mut CommonState,
     server_hello: &ServerHelloPayload,
+    // PRISMITM-DFM: Scope unknown_extensions rejection strictly to active DfmProfile connections (R10).
+    dfm_active: bool,
 ) -> Result<(), Error> {
-    // PRISMITM-DFM: Also reject any unknown extensions in TLS 1.3 ServerHello
-    // because `only_contains` only inspects known struct fields.
+    // PRISMITM-DFM: Reject unknown extensions in TLS 1.3 ServerHello only when DfmProfile is active
+    // so non-DFM (feature disabled or dfm_profile = None) behavior stays identical to upstream rustls (R10).
     if !server_hello.only_contains(ALLOWED_PLAINTEXT_EXTS)
-        || !server_hello
-            .unknown_extensions
-            .is_empty()
+        || (dfm_active
+            && !server_hello
+                .unknown_extensions
+                .is_empty())
     {
         return Err(common.send_fatal_alert(
             AlertDescription::UnsupportedExtension,
@@ -517,6 +517,8 @@ fn validate_encrypted_extensions(
     common: &mut CommonState,
     hello: &ClientHelloDetails,
     exts: &ServerExtensions<'_>,
+    // PRISMITM-DFM: Enforce RFC 8446 §4.2/§4.3.1 EE extension context when DfmProfile is active (R7).
+    dfm_active: bool,
 ) -> Result<(), Error> {
     if hello.server_sent_unsolicited_extensions(exts, &[]) {
         return Err(common.send_fatal_alert(
@@ -530,6 +532,26 @@ fn validate_encrypted_extensions(
             AlertDescription::UnsupportedExtension,
             PeerMisbehaved::DisallowedEncryptedExtension,
         ));
+    }
+
+    // PRISMITM-DFM: In DFM mode, block CH/CT-only extensions in TLS 1.3 EE (status_request(5)
+    // and any unknown extension other than RFC 8446 §4.2.7 supported_groups(10), R7).
+    if dfm_active {
+        let supported_groups_id = u16::from(ExtensionType::EllipticCurves);
+        let has_disallowed_unknown = exts
+            .unknown_extensions
+            .iter()
+            .any(|&id| id != supported_groups_id);
+        if exts
+            .certificate_status_request_ack
+            .is_some()
+            || has_disallowed_unknown
+        {
+            return Err(common.send_fatal_alert(
+                AlertDescription::UnsupportedExtension,
+                PeerMisbehaved::DisallowedEncryptedExtension,
+            ));
+        }
     }
 
     Ok(())
@@ -563,7 +585,12 @@ impl State<ClientConnectionData> for ExpectEncryptedExtensions {
         debug!("TLS1.3 encrypted extensions: {exts:?}");
         self.transcript.add_message(&m);
 
-        validate_encrypted_extensions(cx.common, &self.hello, exts)?;
+        // PRISMITM-DFM: Pass active DFM flag into EE validation (R7).
+        #[cfg(feature = "dfm")]
+        let dfm_active = cx.data.dfm_offered.is_some();
+        #[cfg(not(feature = "dfm"))]
+        let dfm_active = false;
+        validate_encrypted_extensions(cx.common, &self.hello, exts, dfm_active)?;
         hs::process_alpn_protocol(
             cx.common,
             &self.hello.alpn_protocols,
@@ -1262,12 +1289,13 @@ impl State<ClientConnectionData> for ExpectCertificateVerify<'_> {
 
         // 2. Verify their signature on the handshake.
         // PRISMITM-DFM: Enforce CertificateVerify scheme was both actually offered in CH1
-        // and present in the active verifier set (reject advertise-only ML-DSA / unoffered schemes).
+        // and present in the active verifier set (reject advertise-only ML-DSA / unoffered schemes, R4).
         #[cfg(feature = "dfm")]
         if let Some(dfm) = &cx.data.dfm_offered {
-            if !dfm
-                .active_sig_schemes
-                .contains(&cert_verify.scheme)
+            if crate::dfm::is_advertise_only_signature_scheme(cert_verify.scheme)
+                || !dfm
+                    .active_sig_schemes
+                    .contains(&cert_verify.scheme)
                 || !self
                     .config
                     .verifier

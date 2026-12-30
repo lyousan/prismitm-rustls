@@ -1600,10 +1600,10 @@ mod l1_tests {
                     DfmSignatureSchemeEntry::Scheme(SignatureScheme::RSA_PKCS1_SHA384),
                     DfmSignatureSchemeEntry::Scheme(SignatureScheme::RSA_PSS_SHA512),
                     DfmSignatureSchemeEntry::Scheme(SignatureScheme::RSA_PKCS1_SHA512),
-                    // Advertise-only post-quantum ML-DSA schemes (Contract #6).
-                    DfmSignatureSchemeEntry::Scheme(SignatureScheme::Unknown(0x0904)),
-                    DfmSignatureSchemeEntry::Scheme(SignatureScheme::Unknown(0x0905)),
-                    DfmSignatureSchemeEntry::Scheme(SignatureScheme::Unknown(0x0906)),
+                    // Advertise-only post-quantum ML-DSA schemes via canonical u16 conversion (Contract #6 / R4).
+                    DfmSignatureSchemeEntry::Scheme(SignatureScheme::from(0x0904u16)),
+                    DfmSignatureSchemeEntry::Scheme(SignatureScheme::from(0x0905u16)),
+                    DfmSignatureSchemeEntry::Scheme(SignatureScheme::from(0x0906u16)),
                 ]),
                 DfmExtensionTemplate::SignedCertificateTimestamp,
                 DfmExtensionTemplate::KeyShare(vec![
@@ -1644,17 +1644,82 @@ mod l1_tests {
     const CHROME_159_GOLDEN_JA3_MD5: &str = "b5528a804c15ae4de2f50a4b4d979bcc";
     const CHROME_159_GOLDEN_JA4: &str = "t13d1517h2_8daaf6152771_922a85523ee2";
 
+    /// Offline deterministic Brotli-tagged test codec so Chrome 159's
+    /// `CompressCertificate([Brotli])` is verified with a real matching
+    /// `CertDecompressor` under `--no-default-features --features dfm,std,tls12,logging` (R9).
+    #[derive(Debug)]
+    struct TestBrotliDecompressor;
+
+    impl crate::compress::CertDecompressor for TestBrotliDecompressor {
+        fn decompress(
+            &self,
+            input: &[u8],
+            output: &mut [u8],
+        ) -> Result<(), crate::compress::DecompressionFailed> {
+            if input.len() != output.len() {
+                return Err(crate::compress::DecompressionFailed);
+            }
+            for (dst, &src) in output.iter_mut().zip(input.iter()) {
+                *dst = src ^ 0x5a;
+            }
+            Ok(())
+        }
+
+        fn algorithm(&self) -> CertificateCompressionAlgorithm {
+            CertificateCompressionAlgorithm::Brotli
+        }
+    }
+
+    #[derive(Debug)]
+    struct TestBrotliCompressor;
+
+    impl crate::compress::CertCompressor for TestBrotliCompressor {
+        fn compress(
+            &self,
+            mut input: Vec<u8>,
+            _level: crate::compress::CompressionLevel,
+        ) -> Result<Vec<u8>, crate::compress::CompressionFailed> {
+            for b in &mut input {
+                *b ^= 0x5a;
+            }
+            Ok(input)
+        }
+
+        fn algorithm(&self) -> CertificateCompressionAlgorithm {
+            CertificateCompressionAlgorithm::Brotli
+        }
+    }
+
+    static TEST_BROTLI_DECOMPRESSOR: TestBrotliDecompressor = TestBrotliDecompressor;
+    static TEST_BROTLI_COMPRESSOR: TestBrotliCompressor = TestBrotliCompressor;
+
     fn make_dfm_client_config(
         provider: CryptoProvider,
         versions: &[&'static crate::SupportedProtocolVersion],
         profile: DfmProfile,
         alpn: Vec<Vec<u8>>,
     ) -> Arc<ClientConfig> {
+        let needs_test_brotli = profile.extensions.iter().any(|ext| {
+            matches!(
+                ext,
+                DfmExtensionTemplate::CompressCertificate(algs)
+                    if algs.contains(&CertificateCompressionAlgorithm::Brotli)
+            )
+        });
         let mut cfg = ClientConfig::builder_with_provider(provider.into())
             .with_protocol_versions(versions)
             .expect("valid versions")
             .with_root_certificates(ecdsa_p256_roots())
             .with_no_client_auth();
+        if needs_test_brotli
+            && !cfg
+                .cert_decompressors
+                .iter()
+                .any(|d| d.algorithm() == CertificateCompressionAlgorithm::Brotli)
+        {
+            cfg.cert_decompressors
+                .push(&TEST_BROTLI_DECOMPRESSOR);
+        }
         cfg.alpn_protocols = alpn;
         cfg.dfm_profile = Some(Arc::new(profile));
         Arc::new(cfg)
@@ -2421,7 +2486,7 @@ mod l1_tests {
                 DfmExtensionTemplate::EcPointFormats(vec![ECPointFormat::Uncompressed]),
                 DfmExtensionTemplate::SignatureAlgorithms(vec![
                     DfmSignatureSchemeEntry::Scheme(SignatureScheme::ECDSA_NISTP256_SHA256),
-                    DfmSignatureSchemeEntry::Scheme(SignatureScheme::Unknown(0x0904)),
+                    DfmSignatureSchemeEntry::Scheme(SignatureScheme::from(0x0904u16)),
                 ]),
             ],
         };
@@ -2521,7 +2586,7 @@ mod l1_tests {
         for (bad_group, bad_sig, expected_err) in [
             (
                 NamedGroup::X25519,
-                SignatureScheme::Unknown(0x0904), // advertise-only ML-DSA
+                SignatureScheme::from(0x0904u16), // advertise-only ML-DSA
                 Error::PeerMisbehaved(PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme),
             ),
             (
@@ -3031,6 +3096,8 @@ mod l1_tests {
                 .with_no_client_auth();
             cfg.key_log = key_log.clone();
             cfg.alpn_protocols = vec![b"h2".to_vec()];
+            cfg.cert_decompressors
+                .push(&TEST_BROTLI_DECOMPRESSOR);
             cfg.dfm_profile = echo_cfg.dfm_profile.clone();
 
             let mut client =
@@ -3213,7 +3280,7 @@ mod l1_tests {
             let mut mldsa_profile = minimal_tls13_dfm_profile();
             mldsa_profile.extensions[2] = DfmExtensionTemplate::SignatureAlgorithms(vec![
                 DfmSignatureSchemeEntry::Scheme(SignatureScheme::ECDSA_NISTP256_SHA256),
-                DfmSignatureSchemeEntry::Scheme(SignatureScheme::Unknown(0x0904)),
+                DfmSignatureSchemeEntry::Scheme(SignatureScheme::from(0x0904u16)),
             ]);
             let mut cfg = ClientConfig::builder_with_provider(default_provider().into())
                 .with_protocol_versions(&[&version::TLS13])
@@ -3316,7 +3383,7 @@ mod l1_tests {
                 version: ProtocolVersion::TLSv1_2,
                 payload: MessagePayload::handshake(HandshakeMessagePayload(
                     HandshakePayload::CertificateVerify(DigitallySignedStruct::new(
-                        SignatureScheme::Unknown(0x0904),
+                        SignatureScheme::from(0x0904u16),
                         vec![0x99; 64],
                     )),
                 )),
@@ -3387,5 +3454,1478 @@ mod l1_tests {
         (hs.len() as u16).encode(&mut rec);
         rec.extend_from_slice(&hs);
         rec
+    }
+
+    // ------------------------------------------------------------------------
+    // Round 2 Fixer Regression Tests (R1-R10)
+    // ------------------------------------------------------------------------
+
+    #[test]
+    fn r1_dfm_trace_redacts_connection_material() {
+        // 1. Direct Debug redaction check on DfmWireExtensions and DfmConnectionState.
+        let sentinel_raw: [u8; 4] = [0xde, 0xad, 0xbe, 0xef];
+        let mut p = minimal_tls13_dfm_profile();
+        p.extensions
+            .push(DfmExtensionTemplate::Raw(DfmRawExtension {
+                typ: 51764,
+                payload: sentinel_raw.to_vec(),
+            }));
+        p.extensions
+            .push(DfmExtensionTemplate::EchGrease(DfmEchGreaseSpec {
+                kdf_id: 0x0001,
+                aead_id: 0x0001,
+                enc_len: 32,
+                payload_len: 64,
+            }));
+
+        let cfg = make_dfm_client_config(
+            default_provider(),
+            &[&version::TLS13],
+            p.clone(),
+            Vec::new(),
+        );
+        let state =
+            crate::dfm::DfmConnectionState::new(&p, cfg.crypto_provider().secure_random).unwrap();
+        let state_dbg = format!("{state:?}");
+        if let Some(ech_body) = &state.ech_grease_body {
+            let ech_slice = format!("{:?}", &ech_body[8..16]);
+            assert!(
+                !state_dbg.contains(&ech_slice),
+                "DfmConnectionState Debug must not leak ECH GREASE bytes"
+            );
+        }
+
+        let plan =
+            crate::dfm::engine::validate_profile(&p, &cfg, crate::common_state::Protocol::Tcp)
+                .unwrap();
+        let mut kx_state = crate::common_state::KxState::None;
+        let shares =
+            crate::dfm::engine::start_initial_key_shares(&plan, &cfg, &mut kx_state).unwrap();
+        let sid = SessionId::random(cfg.crypto_provider().secure_random).unwrap();
+        let built = crate::dfm::engine::build_client_hello(
+            &p,
+            &state,
+            &cfg,
+            crate::common_state::Protocol::Tcp,
+            &ServerName::try_from("localhost").unwrap(),
+            &sid,
+            &crate::msgs::handshake::ClientExtensionsInput::default(),
+            &shares,
+            None,
+            false,
+        )
+        .unwrap();
+        let wire_dbg = format!("{:?}", built.wire_extensions);
+        assert!(
+            !wire_dbg.contains("222, 173, 190, 239") && !wire_dbg.contains("deadbeef"),
+            "DfmWireExtensions Debug must not leak raw extension payload bytes"
+        );
+
+        // 2. Real TRACE capture over CH1 -> HRR (with sentinel cookie) -> CH2 -> SH.
+        #[cfg(feature = "logging")]
+        {
+            struct TraceCaptureLogger;
+            static CAPTURED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+            static TARGET_TID: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
+            static LOGGER: TraceCaptureLogger = TraceCaptureLogger;
+
+            impl log::Log for TraceCaptureLogger {
+                fn enabled(&self, _metadata: &log::Metadata<'_>) -> bool {
+                    true
+                }
+                fn log(&self, record: &log::Record<'_>) {
+                    if record.level() == log::Level::Trace {
+                        let target = *TARGET_TID.lock().unwrap();
+                        if target == Some(std::thread::current().id()) {
+                            CAPTURED
+                                .lock()
+                                .unwrap()
+                                .push(format!("{}", record.args()));
+                        }
+                    }
+                }
+                fn flush(&self) {}
+            }
+
+            if log::set_logger(&LOGGER).is_err() {
+                // Another unit test in this binary already installed env_logger; re-exec just this
+                // test in an isolated subprocess so TRACE capture is never skipped.
+                assert!(
+                    std::env::var_os("PRISMITM_R1_TRACE_CHILD").is_none(),
+                    "failed to install TraceCaptureLogger in isolated child process"
+                );
+                let status = std::process::Command::new(std::env::current_exe().unwrap())
+                    .env("PRISMITM_R1_TRACE_CHILD", "1")
+                    .args([
+                        "--exact",
+                        "dfm::tests::l1_tests::r1_dfm_trace_redacts_connection_material",
+                    ])
+                    .status()
+                    .expect("spawn isolated trace capture test");
+                assert!(
+                    status.success(),
+                    "isolated TRACE capture test failed (status={status})"
+                );
+                return;
+            }
+            *TARGET_TID.lock().unwrap() = Some(std::thread::current().id());
+            log::set_max_level(log::LevelFilter::Trace);
+            CAPTURED.lock().unwrap().clear();
+
+            let mut client =
+                ClientConnection::new(cfg.clone(), ServerName::try_from("localhost").unwrap())
+                    .unwrap();
+            let mut ch1_wire = Vec::new();
+            client.write_tls(&mut ch1_wire).unwrap();
+            let ch1 = parse_raw_client_hello(&ch1_wire);
+
+            let cookie_bytes: [u8; 8] = [0xca, 0xfe, 0xba, 0xbe, 0x99, 0x88, 0x77, 0x66];
+            let hrr = Message {
+                version: ProtocolVersion::TLSv1_2,
+                payload: MessagePayload::handshake(HandshakeMessagePayload(
+                    HandshakePayload::HelloRetryRequest(HelloRetryRequest {
+                        legacy_version: ProtocolVersion::TLSv1_2,
+                        session_id: SessionId::read_bytes(&{
+                            let mut v = vec![ch1.session_id.len() as u8];
+                            v.extend_from_slice(&ch1.session_id);
+                            v
+                        })
+                        .unwrap(),
+                        cipher_suite: CipherSuite::TLS13_AES_128_GCM_SHA256,
+                        extensions: HelloRetryRequestExtensions {
+                            supported_versions: Some(ProtocolVersion::TLSv1_3),
+                            cookie: Some(PayloadU16::new(cookie_bytes.to_vec())),
+                            key_share: None,
+                            ..HelloRetryRequestExtensions::default()
+                        },
+                    }),
+                )),
+            };
+            client
+                .read_tls(&mut hrr.into_wire_bytes().as_slice())
+                .unwrap();
+            client.process_new_packets().unwrap();
+            let mut ch2_wire = Vec::new();
+            client.write_tls(&mut ch2_wire).unwrap();
+
+            let sh_random = [0xab; 32];
+            let sh = Message {
+                version: ProtocolVersion::TLSv1_2,
+                payload: MessagePayload::handshake(HandshakeMessagePayload(
+                    HandshakePayload::ServerHello(ServerHelloPayload {
+                        random: Random(sh_random),
+                        compression_method: Compression::Null,
+                        cipher_suite: CipherSuite::TLS13_AES_128_GCM_SHA256,
+                        legacy_version: ProtocolVersion::TLSv1_2,
+                        session_id: SessionId::read_bytes(&{
+                            let mut v = vec![ch1.session_id.len() as u8];
+                            v.extend_from_slice(&ch1.session_id);
+                            v
+                        })
+                        .unwrap(),
+                        extensions: Box::new(ServerExtensions {
+                            selected_version: Some(ProtocolVersion::TLSv1_3),
+                            key_share: Some(KeyShareEntry::new(
+                                NamedGroup::X25519,
+                                &[0x55; 32][..],
+                            )),
+                            ..ServerExtensions::default()
+                        }),
+                    }),
+                )),
+            };
+            client
+                .read_tls(&mut sh.into_wire_bytes().as_slice())
+                .unwrap();
+            client.process_new_packets().unwrap();
+
+            let logs = CAPTURED.lock().unwrap().join("\n");
+            *TARGET_TID.lock().unwrap() = None;
+            let ch_rand_hex = hex::encode(ch1.random);
+            let ch_sid_hex = hex::encode(&ch1.session_id);
+            let sh_rand_hex = hex::encode(sh_random);
+            let cookie_hex = hex::encode(cookie_bytes);
+            let raw_hex = hex::encode(sentinel_raw);
+
+            assert!(
+                logs.contains("Sending DFM ClientHello"),
+                "must emit DFM CH trace metadata"
+            );
+            assert!(
+                logs.contains("Got DFM HRR"),
+                "must emit DFM HRR trace metadata"
+            );
+            assert!(
+                logs.contains("We got DFM ServerHello"),
+                "must emit DFM SH trace metadata"
+            );
+            assert!(
+                !logs.contains("encoded:"),
+                "TRACE must not dump raw encoded message"
+            );
+            assert!(
+                !logs.contains(&ch_rand_hex),
+                "TRACE must not leak CH random"
+            );
+            assert!(
+                !logs.contains(&ch_sid_hex),
+                "TRACE must not leak CH session_id"
+            );
+            assert!(
+                !logs.contains(&sh_rand_hex),
+                "TRACE must not leak SH random"
+            );
+            assert!(
+                !logs.contains(&cookie_hex),
+                "TRACE must not leak HRR cookie"
+            );
+            assert!(
+                !logs.contains("202, 254, 186, 190"),
+                "TRACE must not leak cookie bytes"
+            );
+            assert!(
+                !logs.contains(&raw_hex),
+                "TRACE must not leak Raw extension body"
+            );
+            assert!(
+                !logs.contains("222, 173, 190, 239"),
+                "TRACE must not leak Raw extension bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn r2_b05_illegal_advertise_only_selections_fail_with_protocol_errors() {
+        let mut profile = minimal_tls13_dfm_profile();
+        profile.cipher_suites = vec![
+            DfmCipherSuiteEntry::Suite(CipherSuite::TLS13_AES_128_GCM_SHA256),
+            DfmCipherSuiteEntry::Suite(CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256),
+            DfmCipherSuiteEntry::Suite(CipherSuite::TLS_RSA_WITH_AES_128_GCM_SHA256),
+            DfmCipherSuiteEntry::Suite(CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA),
+        ];
+        profile.extensions[4] = DfmExtensionTemplate::SupportedVersions(vec![
+            DfmVersionEntry::Version(ProtocolVersion::TLSv1_3),
+            DfmVersionEntry::Version(ProtocolVersion::TLSv1_2),
+        ]);
+        let cfg = make_dfm_client_config(
+            default_provider(),
+            crate::DEFAULT_VERSIONS,
+            profile,
+            Vec::new(),
+        );
+
+        // 1. After TLS 1.3 HRR, a TLS 1.2 SH selecting advertised RSA must fail with
+        //    SelectedDifferentCipherSuiteAfterRetry (NOT AdvertiseOnlyCipherSuiteSelected).
+        {
+            let mut client =
+                ClientConnection::new(cfg.clone(), ServerName::try_from("localhost").unwrap())
+                    .unwrap();
+            let mut ch1_wire = Vec::new();
+            client.write_tls(&mut ch1_wire).unwrap();
+            let ch1 = parse_raw_client_hello(&ch1_wire);
+
+            let hrr = Message {
+                version: ProtocolVersion::TLSv1_2,
+                payload: MessagePayload::handshake(HandshakeMessagePayload(
+                    HandshakePayload::HelloRetryRequest(HelloRetryRequest {
+                        legacy_version: ProtocolVersion::TLSv1_2,
+                        session_id: SessionId::read_bytes(&{
+                            let mut v = vec![ch1.session_id.len() as u8];
+                            v.extend_from_slice(&ch1.session_id);
+                            v
+                        })
+                        .unwrap(),
+                        cipher_suite: CipherSuite::TLS13_AES_128_GCM_SHA256,
+                        extensions: HelloRetryRequestExtensions {
+                            supported_versions: Some(ProtocolVersion::TLSv1_3),
+                            key_share: Some(NamedGroup::secp256r1),
+                            ..HelloRetryRequestExtensions::default()
+                        },
+                    }),
+                )),
+            };
+            client
+                .read_tls(&mut hrr.into_wire_bytes().as_slice())
+                .unwrap();
+            client.process_new_packets().unwrap();
+            let mut ch2_wire = Vec::new();
+            client.write_tls(&mut ch2_wire).unwrap();
+
+            let bad_sh = Message {
+                version: ProtocolVersion::TLSv1_2,
+                payload: MessagePayload::handshake(HandshakeMessagePayload(
+                    HandshakePayload::ServerHello(ServerHelloPayload {
+                        random: Random([0x11; 32]),
+                        compression_method: Compression::Null,
+                        cipher_suite: CipherSuite::TLS_RSA_WITH_AES_128_GCM_SHA256,
+                        legacy_version: ProtocolVersion::TLSv1_2,
+                        session_id: SessionId::empty(),
+                        extensions: Box::new(ServerExtensions::default()),
+                    }),
+                )),
+            };
+            client
+                .read_tls(&mut bad_sh.into_wire_bytes().as_slice())
+                .unwrap();
+            assert_eq!(
+                client.process_new_packets(),
+                Err(Error::PeerMisbehaved(
+                    PeerMisbehaved::SelectedDifferentCipherSuiteAfterRetry
+                ))
+            );
+        }
+
+        // 2. First TLS 1.2 SH selecting advertised RSA with RFC 8446 §4.1.3 downgrade sentinel.
+        {
+            let mut client =
+                ClientConnection::new(cfg.clone(), ServerName::try_from("localhost").unwrap())
+                    .unwrap();
+            let mut ch1_wire = Vec::new();
+            client.write_tls(&mut ch1_wire).unwrap();
+
+            let mut rand_bytes = [0x22u8; 32];
+            rand_bytes[24..].copy_from_slice(&crate::tls12::DOWNGRADE_SENTINEL);
+            let bad_sh = Message {
+                version: ProtocolVersion::TLSv1_2,
+                payload: MessagePayload::handshake(HandshakeMessagePayload(
+                    HandshakePayload::ServerHello(ServerHelloPayload {
+                        random: Random(rand_bytes),
+                        compression_method: Compression::Null,
+                        cipher_suite: CipherSuite::TLS_RSA_WITH_AES_128_GCM_SHA256,
+                        legacy_version: ProtocolVersion::TLSv1_2,
+                        session_id: SessionId::empty(),
+                        extensions: Box::new(ServerExtensions::default()),
+                    }),
+                )),
+            };
+            client
+                .read_tls(&mut bad_sh.into_wire_bytes().as_slice())
+                .unwrap();
+            assert_eq!(
+                client.process_new_packets(),
+                Err(Error::PeerMisbehaved(
+                    PeerMisbehaved::AttemptedDowngradeToTls12WhenTls13IsSupported
+                ))
+            );
+        }
+
+        // 3. First TLS 1.2 SH selecting advertised CBC echoing non-empty compatibility session_id.
+        {
+            let mut client =
+                ClientConnection::new(cfg.clone(), ServerName::try_from("localhost").unwrap())
+                    .unwrap();
+            let mut ch1_wire = Vec::new();
+            client.write_tls(&mut ch1_wire).unwrap();
+            let ch1 = parse_raw_client_hello(&ch1_wire);
+
+            let bad_sh = Message {
+                version: ProtocolVersion::TLSv1_2,
+                payload: MessagePayload::handshake(HandshakeMessagePayload(
+                    HandshakePayload::ServerHello(ServerHelloPayload {
+                        random: Random([0x33; 32]),
+                        compression_method: Compression::Null,
+                        cipher_suite: CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
+                        legacy_version: ProtocolVersion::TLSv1_2,
+                        session_id: SessionId::read_bytes(&{
+                            let mut v = vec![ch1.session_id.len() as u8];
+                            v.extend_from_slice(&ch1.session_id);
+                            v
+                        })
+                        .unwrap(),
+                        extensions: Box::new(ServerExtensions::default()),
+                    }),
+                )),
+            };
+            client
+                .read_tls(&mut bad_sh.into_wire_bytes().as_slice())
+                .unwrap();
+            assert_eq!(
+                client.process_new_packets(),
+                Err(Error::PeerMisbehaved(
+                    PeerMisbehaved::ServerEchoedCompatibilitySessionId
+                ))
+            );
+        }
+
+        // 4. TLS 1.3 SH selecting advertised TLS 1.2 RSA suite -> SelectedUnusableCipherSuiteForVersion.
+        {
+            let mut client =
+                ClientConnection::new(cfg, ServerName::try_from("localhost").unwrap()).unwrap();
+            let mut ch1_wire = Vec::new();
+            client.write_tls(&mut ch1_wire).unwrap();
+            let ch1 = parse_raw_client_hello(&ch1_wire);
+
+            let bad_sh = Message {
+                version: ProtocolVersion::TLSv1_2,
+                payload: MessagePayload::handshake(HandshakeMessagePayload(
+                    HandshakePayload::ServerHello(ServerHelloPayload {
+                        random: Random([0x44; 32]),
+                        compression_method: Compression::Null,
+                        cipher_suite: CipherSuite::TLS_RSA_WITH_AES_128_GCM_SHA256,
+                        legacy_version: ProtocolVersion::TLSv1_2,
+                        session_id: SessionId::read_bytes(&{
+                            let mut v = vec![ch1.session_id.len() as u8];
+                            v.extend_from_slice(&ch1.session_id);
+                            v
+                        })
+                        .unwrap(),
+                        extensions: Box::new(ServerExtensions {
+                            selected_version: Some(ProtocolVersion::TLSv1_3),
+                            key_share: Some(KeyShareEntry::new(
+                                NamedGroup::X25519,
+                                &[0x55; 32][..],
+                            )),
+                            ..ServerExtensions::default()
+                        }),
+                    }),
+                )),
+            };
+            client
+                .read_tls(&mut bad_sh.into_wire_bytes().as_slice())
+                .unwrap();
+            assert_eq!(
+                client.process_new_packets(),
+                Err(Error::PeerMisbehaved(
+                    PeerMisbehaved::SelectedUnusableCipherSuiteForVersion
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn r3_raw_rejects_all_known_and_reserved_extension_types() {
+        for known_or_reserved in [
+            1u16,   // max_fragment_length
+            2,      // client_certificate_url
+            12,     // srp
+            14,     // use_srtp
+            15,     // heartbeat
+            34,     // delegated_credential (reserved)
+            46,     // ticket_early_data_info
+            48,     // oid_filters
+            49,     // post_handshake_auth
+            0x3374, // next_protocol_negotiation
+            0x754f, // channel_id
+        ] {
+            let mut p = minimal_tls13_dfm_profile();
+            p.extensions
+                .push(DfmExtensionTemplate::Raw(DfmRawExtension {
+                    typ: known_or_reserved,
+                    payload: vec![0x01],
+                }));
+            let cfg = make_dfm_client_config(default_provider(), &[&version::TLS13], p, Vec::new());
+            assert_eq!(
+                ClientConnection::new(cfg, ServerName::try_from("localhost").unwrap()).err(),
+                Some(Error::Dfm(DfmError::RawExtensionDisallowed {
+                    typ: known_or_reserved
+                })),
+                "Raw extension {known_or_reserved} must be rejected before sending"
+            );
+        }
+    }
+
+    #[test]
+    fn r4_mldsa_canonical_u16_advertised_and_rejected_even_if_verifier_claims_support() {
+        assert_eq!(SignatureScheme::from(0x0904u16), SignatureScheme::ML_DSA_44);
+        assert_eq!(SignatureScheme::from(0x0905u16), SignatureScheme::ML_DSA_65);
+        assert_eq!(SignatureScheme::from(0x0906u16), SignatureScheme::ML_DSA_87);
+
+        let mldsa_schemes = [
+            SignatureScheme::from(0x0904u16),
+            SignatureScheme::from(0x0905u16),
+            SignatureScheme::from(0x0906u16),
+        ];
+
+        // 1. Default ring verifier accepts all 3 canonical ML-DSA schemes as advertise-only on wire.
+        let mut p = minimal_tls13_dfm_profile();
+        p.extensions[2] = DfmExtensionTemplate::SignatureAlgorithms(vec![
+            DfmSignatureSchemeEntry::Scheme(SignatureScheme::ECDSA_NISTP256_SHA256),
+            DfmSignatureSchemeEntry::Scheme(mldsa_schemes[0]),
+            DfmSignatureSchemeEntry::Scheme(mldsa_schemes[1]),
+            DfmSignatureSchemeEntry::Scheme(mldsa_schemes[2]),
+        ]);
+        let default_cfg = make_dfm_client_config(
+            default_provider(),
+            &[&version::TLS13],
+            p.clone(),
+            Vec::new(),
+        );
+        let mut c = ClientConnection::new(default_cfg, ServerName::try_from("localhost").unwrap())
+            .expect("canonical ML-DSA u16 schemes must be advertisable under default verifier");
+        let mut w = Vec::new();
+        c.write_tls(&mut w).unwrap();
+        assert_eq!(
+            parse_raw_client_hello(&w)
+                .signature_algorithms()
+                .unwrap(),
+            vec![0x0403, 0x0904, 0x0905, 0x0906]
+        );
+
+        // 2. Even if a custom verifier claims ML-DSA support, both TLS 1.2 SKE and TLS 1.3 CV reject it.
+        #[derive(Debug)]
+        struct VerifierClaimingMlDsa;
+        impl ServerCertVerifier for VerifierClaimingMlDsa {
+            fn verify_server_cert(
+                &self,
+                _: &CertificateDer<'_>,
+                _: &[CertificateDer<'_>],
+                _: &ServerName<'_>,
+                _: &[u8],
+                _: UnixTime,
+            ) -> Result<ServerCertVerified, Error> {
+                Ok(ServerCertVerified::assertion())
+            }
+            fn verify_tls12_signature(
+                &self,
+                _: &[u8],
+                _: &CertificateDer<'_>,
+                _: &DigitallySignedStruct,
+            ) -> Result<HandshakeSignatureValid, Error> {
+                Ok(HandshakeSignatureValid::assertion())
+            }
+            fn verify_tls13_signature(
+                &self,
+                _: &[u8],
+                _: &CertificateDer<'_>,
+                _: &DigitallySignedStruct,
+            ) -> Result<HandshakeSignatureValid, Error> {
+                Ok(HandshakeSignatureValid::assertion())
+            }
+            fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+                vec![
+                    SignatureScheme::ECDSA_NISTP256_SHA256,
+                    SignatureScheme::ML_DSA_44,
+                    SignatureScheme::ML_DSA_65,
+                    SignatureScheme::ML_DSA_87,
+                ]
+            }
+        }
+
+        // TLS 1.2 SKE rejection for all 3 ML-DSA schemes.
+        let tls12_profile = DfmProfile {
+            session_id_mode: DfmSessionIdMode::Empty,
+            cipher_suites: vec![DfmCipherSuiteEntry::Suite(
+                CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+            )],
+            extensions: vec![
+                DfmExtensionTemplate::ServerName,
+                DfmExtensionTemplate::ExtendedMasterSecret,
+                DfmExtensionTemplate::SupportedGroups(vec![DfmNamedGroupEntry::Group(
+                    NamedGroup::X25519,
+                )]),
+                DfmExtensionTemplate::EcPointFormats(vec![ECPointFormat::Uncompressed]),
+                DfmExtensionTemplate::SignatureAlgorithms(vec![
+                    DfmSignatureSchemeEntry::Scheme(SignatureScheme::ECDSA_NISTP256_SHA256),
+                    DfmSignatureSchemeEntry::Scheme(mldsa_schemes[0]),
+                    DfmSignatureSchemeEntry::Scheme(mldsa_schemes[1]),
+                    DfmSignatureSchemeEntry::Scheme(mldsa_schemes[2]),
+                ]),
+            ],
+        };
+        let mut cfg12 = ClientConfig::builder_with_provider(default_provider().into())
+            .with_protocol_versions(&[&version::TLS12])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(VerifierClaimingMlDsa))
+            .with_no_client_auth();
+        cfg12.dfm_profile = Some(Arc::new(tls12_profile));
+        let cfg12 = Arc::new(cfg12);
+
+        for scheme in mldsa_schemes {
+            let mut client =
+                ClientConnection::new(cfg12.clone(), ServerName::try_from("localhost").unwrap())
+                    .unwrap();
+            let mut w = Vec::new();
+            client.write_tls(&mut w).unwrap();
+
+            let sh = Message {
+                version: ProtocolVersion::TLSv1_2,
+                payload: MessagePayload::handshake(HandshakeMessagePayload(
+                    HandshakePayload::ServerHello(ServerHelloPayload {
+                        random: Random([0x10; 32]),
+                        compression_method: Compression::Null,
+                        cipher_suite: CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                        legacy_version: ProtocolVersion::TLSv1_2,
+                        session_id: SessionId::empty(),
+                        extensions: Box::new(ServerExtensions {
+                            extended_master_secret_ack: Some(()),
+                            ..ServerExtensions::default()
+                        }),
+                    }),
+                )),
+            };
+            let cert = Message {
+                version: ProtocolVersion::TLSv1_2,
+                payload: MessagePayload::handshake(HandshakeMessagePayload(
+                    HandshakePayload::Certificate(CertificateChain(vec![CertificateDer::from(
+                        &b"dummy"[..],
+                    )])),
+                )),
+            };
+            let ske = Message {
+                version: ProtocolVersion::TLSv1_2,
+                payload: MessagePayload::handshake(HandshakeMessagePayload(
+                    HandshakePayload::ServerKeyExchange(ServerKeyExchangePayload::Known(
+                        ServerKeyExchange {
+                            dss: DigitallySignedStruct::new(scheme, vec![0xaa; 64]),
+                            params: ServerKeyExchangeParams::Ecdh(ServerEcdhParams {
+                                curve_params: EcParameters {
+                                    curve_type: ECCurveType::NamedCurve,
+                                    named_group: NamedGroup::X25519,
+                                },
+                                public: PayloadU8::new(vec![0xbb; 32]),
+                            }),
+                        },
+                    )),
+                )),
+            };
+            let done = Message {
+                version: ProtocolVersion::TLSv1_2,
+                payload: MessagePayload::handshake(HandshakeMessagePayload(
+                    HandshakePayload::ServerHelloDone,
+                )),
+            };
+            let mut err = Ok(());
+            for msg in [sh, cert, ske, done] {
+                client
+                    .read_tls(&mut msg.into_wire_bytes().as_slice())
+                    .unwrap();
+                if let Err(e) = client.process_new_packets() {
+                    err = Err(e);
+                    break;
+                }
+            }
+            assert_eq!(
+                err,
+                Err(Error::PeerMisbehaved(
+                    PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme
+                )),
+                "TLS 1.2 SKE with {scheme:?} must be rejected even if verifier claims support"
+            );
+        }
+
+        // TLS 1.3 CertificateVerify rejection for all 3 ML-DSA schemes.
+        for scheme in mldsa_schemes {
+            let key_log = Arc::new(CaptureKeyLog::default());
+            let mut cfg13 = ClientConfig::builder_with_provider(default_provider().into())
+                .with_protocol_versions(&[&version::TLS13])
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(VerifierClaimingMlDsa))
+                .with_no_client_auth();
+            cfg13.key_log = key_log.clone();
+            cfg13.dfm_profile = Some(Arc::new(p.clone()));
+
+            let mut client =
+                ClientConnection::new(Arc::new(cfg13), ServerName::try_from("localhost").unwrap())
+                    .unwrap();
+            let mut ch_wire = Vec::new();
+            client.write_tls(&mut ch_wire).unwrap();
+            let ch = parse_raw_client_hello(&ch_wire);
+
+            let sh = Message {
+                version: ProtocolVersion::TLSv1_2,
+                payload: MessagePayload::handshake(HandshakeMessagePayload(
+                    HandshakePayload::ServerHello(ServerHelloPayload {
+                        random: Random([0x25; 32]),
+                        compression_method: Compression::Null,
+                        cipher_suite: CipherSuite::TLS13_AES_128_GCM_SHA256,
+                        legacy_version: ProtocolVersion::TLSv1_2,
+                        session_id: SessionId::read_bytes(&{
+                            let mut v = vec![ch.session_id.len() as u8];
+                            v.extend_from_slice(&ch.session_id);
+                            v
+                        })
+                        .unwrap(),
+                        extensions: Box::new(ServerExtensions {
+                            selected_version: Some(ProtocolVersion::TLSv1_3),
+                            key_share: Some(KeyShareEntry::new(
+                                NamedGroup::X25519,
+                                &[0x66; 32][..],
+                            )),
+                            ..ServerExtensions::default()
+                        }),
+                    }),
+                )),
+            };
+            client
+                .read_tls(&mut sh.into_wire_bytes().as_slice())
+                .unwrap();
+            client.process_new_packets().unwrap();
+
+            let secret = key_log
+                .server_hs_secret
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap();
+            let suite = crate::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256
+                .tls13()
+                .unwrap();
+            let okm = crate::crypto::tls13::OkmBlock::new(&secret);
+            let expander = suite
+                .hkdf_provider
+                .expander_for_okm(&okm);
+            let mut encrypter = suite.aead_alg.encrypter(
+                derive_traffic_key(expander.as_ref(), suite.aead_alg),
+                derive_traffic_iv(expander.as_ref()),
+            );
+
+            let ee = PlainMessage::from(Message {
+                version: ProtocolVersion::TLSv1_2,
+                payload: MessagePayload::handshake(HandshakeMessagePayload(
+                    HandshakePayload::EncryptedExtensions(Box::new(ServerExtensions::default())),
+                )),
+            });
+            client
+                .read_tls(
+                    &mut encrypter
+                        .encrypt(ee.borrow_outbound(), 0)
+                        .unwrap()
+                        .encode()
+                        .as_slice(),
+                )
+                .unwrap();
+            client.process_new_packets().unwrap();
+
+            let (certs, _) = ecdsa_p256_server_cert_and_key();
+            let cert_msg = PlainMessage::from(Message {
+                version: ProtocolVersion::TLSv1_2,
+                payload: MessagePayload::handshake(HandshakeMessagePayload(
+                    HandshakePayload::CertificateTls13(
+                        crate::msgs::handshake::CertificatePayloadTls13::new(certs.iter(), None),
+                    ),
+                )),
+            });
+            client
+                .read_tls(
+                    &mut encrypter
+                        .encrypt(cert_msg.borrow_outbound(), 1)
+                        .unwrap()
+                        .encode()
+                        .as_slice(),
+                )
+                .unwrap();
+            client.process_new_packets().unwrap();
+
+            let cv = PlainMessage::from(Message {
+                version: ProtocolVersion::TLSv1_2,
+                payload: MessagePayload::handshake(HandshakeMessagePayload(
+                    HandshakePayload::CertificateVerify(DigitallySignedStruct::new(
+                        scheme,
+                        vec![0x99; 64],
+                    )),
+                )),
+            });
+            client
+                .read_tls(
+                    &mut encrypter
+                        .encrypt(cv.borrow_outbound(), 2)
+                        .unwrap()
+                        .encode()
+                        .as_slice(),
+                )
+                .unwrap();
+            assert_eq!(
+                client.process_new_packets(),
+                Err(Error::PeerMisbehaved(
+                    PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme
+                )),
+                "TLS 1.3 CV with {scheme:?} must be rejected even if verifier claims support"
+            );
+        }
+    }
+
+    #[test]
+    fn r5_key_share_must_be_same_order_subsequence_of_supported_groups() {
+        // 1. Reversed real groups rejected before send.
+        let mut rev = minimal_tls13_dfm_profile();
+        rev.extensions[1] = DfmExtensionTemplate::SupportedGroups(vec![
+            DfmNamedGroupEntry::Group(NamedGroup::X25519),
+            DfmNamedGroupEntry::Group(NamedGroup::secp256r1),
+        ]);
+        rev.extensions[3] = DfmExtensionTemplate::KeyShare(vec![
+            DfmKeyShareEntry::Group(NamedGroup::secp256r1),
+            DfmKeyShareEntry::Group(NamedGroup::X25519),
+        ]);
+        let cfg_rev =
+            make_dfm_client_config(default_provider(), &[&version::TLS13], rev, Vec::new());
+        assert!(matches!(
+            ClientConnection::new(cfg_rev, ServerName::try_from("localhost").unwrap()).err(),
+            Some(Error::Dfm(DfmError::InvalidProfile(_)))
+        ));
+
+        // 2. Reversed GREASE order relative to real group rejected before send.
+        for (groups, shares) in [
+            (
+                vec![
+                    DfmNamedGroupEntry::Group(NamedGroup::X25519),
+                    DfmNamedGroupEntry::Grease,
+                    DfmNamedGroupEntry::Group(NamedGroup::secp256r1),
+                ],
+                vec![
+                    DfmKeyShareEntry::Grease,
+                    DfmKeyShareEntry::Group(NamedGroup::X25519),
+                ],
+            ),
+            (
+                vec![
+                    DfmNamedGroupEntry::Grease,
+                    DfmNamedGroupEntry::Group(NamedGroup::X25519),
+                    DfmNamedGroupEntry::Group(NamedGroup::secp256r1),
+                ],
+                vec![
+                    DfmKeyShareEntry::Group(NamedGroup::X25519),
+                    DfmKeyShareEntry::Grease,
+                ],
+            ),
+        ] {
+            let mut p = minimal_tls13_dfm_profile();
+            p.extensions[1] = DfmExtensionTemplate::SupportedGroups(groups);
+            p.extensions[3] = DfmExtensionTemplate::KeyShare(shares);
+            let cfg = make_dfm_client_config(default_provider(), &[&version::TLS13], p, Vec::new());
+            assert!(matches!(
+                ClientConnection::new(cfg, ServerName::try_from("localhost").unwrap()).err(),
+                Some(Error::Dfm(DfmError::InvalidProfile(_)))
+            ));
+        }
+
+        // 3. Non-contiguous same-order subsequence (with GREASE) succeeds.
+        let mut non_contig = minimal_tls13_dfm_profile();
+        non_contig.extensions[1] = DfmExtensionTemplate::SupportedGroups(vec![
+            DfmNamedGroupEntry::Grease,
+            DfmNamedGroupEntry::Group(NamedGroup::X25519MLKEM768),
+            DfmNamedGroupEntry::Group(NamedGroup::X25519),
+            DfmNamedGroupEntry::Group(NamedGroup::secp256r1),
+            DfmNamedGroupEntry::Group(NamedGroup::secp384r1),
+        ]);
+        non_contig.extensions[3] = DfmExtensionTemplate::KeyShare(vec![
+            DfmKeyShareEntry::Grease,
+            DfmKeyShareEntry::Group(NamedGroup::X25519),
+            DfmKeyShareEntry::Group(NamedGroup::secp384r1),
+        ]);
+        let cfg_ok = make_dfm_client_config(
+            default_provider(),
+            &[&version::TLS13],
+            non_contig,
+            Vec::new(),
+        );
+        let mut client =
+            ClientConnection::new(cfg_ok, ServerName::try_from("localhost").unwrap()).unwrap();
+        let mut wire = Vec::new();
+        client.write_tls(&mut wire).unwrap();
+        let ch = parse_raw_client_hello(&wire);
+        let groups = ch.supported_groups().unwrap();
+        let ks = ch.key_shares().unwrap();
+        assert_eq!(ks.len(), 3);
+        assert_eq!(ks[0].0, groups[0]);
+        assert_eq!(ks[1].0, u16::from(NamedGroup::X25519));
+        assert_eq!(ks[2].0, u16::from(NamedGroup::secp384r1));
+    }
+
+    #[test]
+    fn r6_multi_grease_slots_distinct_per_list_reused_in_ch2_and_signature_grease_redraw() {
+        // 1. >16 GREASE slots in any single list is unsatisfiable -> rejected before send.
+        {
+            let mut p = minimal_tls13_dfm_profile();
+            let mut suites = vec![DfmCipherSuiteEntry::Grease; GREASE_VALUES.len() + 1];
+            suites.push(DfmCipherSuiteEntry::Suite(
+                CipherSuite::TLS13_AES_128_GCM_SHA256,
+            ));
+            p.cipher_suites = suites;
+            let cfg = make_dfm_client_config(default_provider(), &[&version::TLS13], p, Vec::new());
+            assert!(matches!(
+                ClientConnection::new(cfg, ServerName::try_from("localhost").unwrap()).err(),
+                Some(Error::Dfm(DfmError::InvalidProfile(_)))
+            ));
+        }
+
+        // 2. Constant-byte RNG: multiple GREASE slots within EVERY list stay distinct,
+        //    reused verbatim in CH2, redraw on seed change (including signature_algorithms),
+        //    and naturally collide across independent connections with identical RNG output.
+        #[derive(Debug)]
+        struct ConstRng {
+            byte: AtomicUsize,
+        }
+        impl SecureRandom for ConstRng {
+            fn fill(&self, buf: &mut [u8]) -> Result<(), GetRandomFailed> {
+                buf.fill((self.byte.load(Ordering::SeqCst) & 0xff) as u8);
+                Ok(())
+            }
+        }
+        static CONST_RNG: ConstRng = ConstRng {
+            byte: AtomicUsize::new(0),
+        };
+
+        let multi_grease_profile = DfmProfile {
+            session_id_mode: DfmSessionIdMode::Random32,
+            cipher_suites: vec![
+                DfmCipherSuiteEntry::Grease,
+                DfmCipherSuiteEntry::Suite(CipherSuite::TLS13_AES_128_GCM_SHA256),
+                DfmCipherSuiteEntry::Grease,
+            ],
+            extensions: vec![
+                DfmExtensionTemplate::Grease { payload_len: 0 },
+                DfmExtensionTemplate::ServerName,
+                DfmExtensionTemplate::SupportedGroups(vec![
+                    DfmNamedGroupEntry::Grease,
+                    DfmNamedGroupEntry::Group(NamedGroup::X25519),
+                    DfmNamedGroupEntry::Grease,
+                    DfmNamedGroupEntry::Group(NamedGroup::secp256r1),
+                ]),
+                DfmExtensionTemplate::SignatureAlgorithms(vec![
+                    DfmSignatureSchemeEntry::Grease,
+                    DfmSignatureSchemeEntry::Scheme(SignatureScheme::ECDSA_NISTP256_SHA256),
+                    DfmSignatureSchemeEntry::Grease,
+                ]),
+                DfmExtensionTemplate::KeyShare(vec![
+                    DfmKeyShareEntry::Grease,
+                    DfmKeyShareEntry::Group(NamedGroup::X25519),
+                    DfmKeyShareEntry::Grease,
+                ]),
+                DfmExtensionTemplate::SupportedVersions(vec![
+                    DfmVersionEntry::Grease,
+                    DfmVersionEntry::Version(ProtocolVersion::TLSv1_3),
+                    DfmVersionEntry::Grease,
+                ]),
+                DfmExtensionTemplate::Grease { payload_len: 1 },
+            ],
+        };
+
+        let controlled_provider = CryptoProvider {
+            secure_random: &CONST_RNG,
+            ..default_provider()
+        };
+        let cfg = make_dfm_client_config(
+            controlled_provider,
+            &[&version::TLS13],
+            multi_grease_profile,
+            Vec::new(),
+        );
+
+        let emit = |seed: usize| -> (ClientConnection, RawParsedClientHello) {
+            CONST_RNG
+                .byte
+                .store(seed, Ordering::SeqCst);
+            let mut client =
+                ClientConnection::new(cfg.clone(), ServerName::try_from("localhost").unwrap())
+                    .unwrap();
+            let mut w = Vec::new();
+            client.write_tls(&mut w).unwrap();
+            let ch = parse_raw_client_hello(&w);
+            (client, ch)
+        };
+
+        let (mut c0, ch0) = emit(0);
+        let (_, ch5) = emit(5);
+        let (_, ch0_again) = emit(0);
+
+        // Within a single CH, every multi-GREASE list has strictly distinct codepoints.
+        assert!(is_grease(ch0.cipher_suites[0]) && is_grease(ch0.cipher_suites[2]));
+        assert_ne!(ch0.cipher_suites[0], ch0.cipher_suites[2]);
+
+        let g0 = ch0.supported_groups().unwrap();
+        assert!(is_grease(g0[0]) && is_grease(g0[2]));
+        assert_ne!(g0[0], g0[2]);
+        let ks0 = ch0.key_shares().unwrap();
+        assert_eq!(ks0[0].0, g0[0]);
+        assert_eq!(ks0[2].0, g0[2]);
+
+        let s0 = ch0.signature_algorithms().unwrap();
+        assert!(is_grease(s0[0]) && is_grease(s0[2]));
+        assert_ne!(s0[0], s0[2]);
+
+        let v0 = ch0.supported_versions().unwrap();
+        assert!(is_grease(v0[0]) && is_grease(v0[2]));
+        assert_ne!(v0[0], v0[2]);
+
+        let e0 = ch0.extension_types();
+        assert!(is_grease(e0[0]) && is_grease(e0[6]));
+        assert_ne!(e0[0], e0[6]);
+
+        // Different RNG seeds redraw ALL 5 sites including signature_algorithms.
+        assert_ne!(ch0.cipher_suites[0], ch5.cipher_suites[0]);
+        assert_ne!(g0[0], ch5.supported_groups().unwrap()[0]);
+        assert_ne!(s0[0], ch5.signature_algorithms().unwrap()[0]);
+        assert_ne!(v0[0], ch5.supported_versions().unwrap()[0]);
+        assert_ne!(e0[0], ch5.extension_types()[0]);
+
+        // Natural cross-connection collision allowed when RNG emits identical bytes.
+        assert_eq!(ch0.cipher_suites, ch0_again.cipher_suites);
+        assert_eq!(ch0.signature_algorithms(), ch0_again.signature_algorithms());
+
+        // Pure-cookie HRR CH2 reuses EVERY multi-GREASE mapping identically.
+        let hrr = Message {
+            version: ProtocolVersion::TLSv1_2,
+            payload: MessagePayload::handshake(HandshakeMessagePayload(
+                HandshakePayload::HelloRetryRequest(HelloRetryRequest {
+                    legacy_version: ProtocolVersion::TLSv1_2,
+                    session_id: SessionId::read_bytes(&{
+                        let mut v = vec![ch0.session_id.len() as u8];
+                        v.extend_from_slice(&ch0.session_id);
+                        v
+                    })
+                    .unwrap(),
+                    cipher_suite: CipherSuite::TLS13_AES_128_GCM_SHA256,
+                    extensions: HelloRetryRequestExtensions {
+                        supported_versions: Some(ProtocolVersion::TLSv1_3),
+                        cookie: Some(PayloadU16::new(vec![1, 2, 3, 4])),
+                        key_share: None,
+                        ..HelloRetryRequestExtensions::default()
+                    },
+                }),
+            )),
+        };
+        c0.read_tls(&mut hrr.into_wire_bytes().as_slice())
+            .unwrap();
+        c0.process_new_packets().unwrap();
+        let mut ch2_wire = Vec::new();
+        c0.write_tls(&mut ch2_wire).unwrap();
+        let ch2 = parse_raw_client_hello(&ch2_wire);
+        assert_eq!(ch2.cipher_suites, ch0.cipher_suites);
+        assert_eq!(ch2.supported_groups(), ch0.supported_groups());
+        assert_eq!(ch2.key_shares(), ch0.key_shares());
+        assert_eq!(ch2.signature_algorithms(), ch0.signature_algorithms());
+        assert_eq!(ch2.supported_versions(), ch0.supported_versions());
+        assert_eq!(
+            &ch2.extension_types()[..7],
+            ch0.extension_types().as_slice()
+        );
+    }
+
+    #[test]
+    fn r7_ee_and_sh_extension_context_enforcement() {
+        let mut profile = minimal_tls13_dfm_profile();
+        profile
+            .extensions
+            .push(DfmExtensionTemplate::StatusRequest);
+
+        // Helper to run TLS 1.3 handshake up to EncryptedExtensions and inject raw EE extension.
+        let run_ee_case = |do_cookie_hrr: bool,
+                           ext_id: u16,
+                           ext_body: &[u8]|
+         -> Result<(), Error> {
+            let key_log = Arc::new(CaptureKeyLog::default());
+            let mut cfg = ClientConfig::builder_with_provider(default_provider().into())
+                .with_protocol_versions(&[&version::TLS13])
+                .unwrap()
+                .with_root_certificates(ecdsa_p256_roots())
+                .with_no_client_auth();
+            cfg.key_log = key_log.clone();
+            cfg.dfm_profile = Some(Arc::new(profile.clone()));
+
+            let mut client =
+                ClientConnection::new(Arc::new(cfg), ServerName::try_from("localhost").unwrap())
+                    .unwrap();
+            let mut ch1_wire = Vec::new();
+            client.write_tls(&mut ch1_wire).unwrap();
+            let ch1 = parse_raw_client_hello(&ch1_wire);
+
+            if do_cookie_hrr {
+                let hrr = Message {
+                    version: ProtocolVersion::TLSv1_2,
+                    payload: MessagePayload::handshake(HandshakeMessagePayload(
+                        HandshakePayload::HelloRetryRequest(HelloRetryRequest {
+                            legacy_version: ProtocolVersion::TLSv1_2,
+                            session_id: SessionId::read_bytes(&{
+                                let mut v = vec![ch1.session_id.len() as u8];
+                                v.extend_from_slice(&ch1.session_id);
+                                v
+                            })
+                            .unwrap(),
+                            cipher_suite: CipherSuite::TLS13_AES_128_GCM_SHA256,
+                            extensions: HelloRetryRequestExtensions {
+                                supported_versions: Some(ProtocolVersion::TLSv1_3),
+                                cookie: Some(PayloadU16::new(vec![0xaa, 0xbb, 0xcc])),
+                                key_share: None,
+                                ..HelloRetryRequestExtensions::default()
+                            },
+                        }),
+                    )),
+                };
+                client
+                    .read_tls(&mut hrr.into_wire_bytes().as_slice())
+                    .unwrap();
+                client.process_new_packets().unwrap();
+                let mut ch2_wire = Vec::new();
+                client.write_tls(&mut ch2_wire).unwrap();
+            }
+
+            let sh = Message {
+                version: ProtocolVersion::TLSv1_2,
+                payload: MessagePayload::handshake(HandshakeMessagePayload(
+                    HandshakePayload::ServerHello(ServerHelloPayload {
+                        random: Random([0x21; 32]),
+                        compression_method: Compression::Null,
+                        cipher_suite: CipherSuite::TLS13_AES_128_GCM_SHA256,
+                        legacy_version: ProtocolVersion::TLSv1_2,
+                        session_id: SessionId::read_bytes(&{
+                            let mut v = vec![ch1.session_id.len() as u8];
+                            v.extend_from_slice(&ch1.session_id);
+                            v
+                        })
+                        .unwrap(),
+                        extensions: Box::new(ServerExtensions {
+                            selected_version: Some(ProtocolVersion::TLSv1_3),
+                            key_share: Some(KeyShareEntry::new(
+                                NamedGroup::X25519,
+                                &[0x55; 32][..],
+                            )),
+                            ..ServerExtensions::default()
+                        }),
+                    }),
+                )),
+            };
+            client
+                .read_tls(&mut sh.into_wire_bytes().as_slice())
+                .unwrap();
+            client.process_new_packets().unwrap();
+
+            let secret = key_log
+                .server_hs_secret
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap();
+            let suite = crate::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256
+                .tls13()
+                .unwrap();
+            let okm = crate::crypto::tls13::OkmBlock::new(&secret);
+            let expander = suite
+                .hkdf_provider
+                .expander_for_okm(&okm);
+            let mut encrypter = suite.aead_alg.encrypter(
+                derive_traffic_key(expander.as_ref(), suite.aead_alg),
+                derive_traffic_iv(expander.as_ref()),
+            );
+
+            let ext_total = 4 + ext_body.len();
+            let hs_len = 2 + ext_total;
+            let mut ee_hs = vec![
+                0x08,
+                ((hs_len >> 16) & 0xff) as u8,
+                ((hs_len >> 8) & 0xff) as u8,
+                (hs_len & 0xff) as u8,
+                ((ext_total >> 8) & 0xff) as u8,
+                (ext_total & 0xff) as u8,
+            ];
+            ee_hs.extend_from_slice(&ext_id.to_be_bytes());
+            ee_hs.extend_from_slice(&(ext_body.len() as u16).to_be_bytes());
+            ee_hs.extend_from_slice(ext_body);
+
+            let plain_ee = PlainMessage {
+                typ: crate::ContentType::Handshake,
+                version: ProtocolVersion::TLSv1_2,
+                payload: Payload::new(ee_hs),
+            };
+            let enc_ee = encrypter
+                .encrypt(plain_ee.borrow_outbound(), 0)
+                .unwrap();
+            client
+                .read_tls(&mut enc_ee.encode().as_slice())
+                .unwrap();
+            client.process_new_packets().map(|_| ())
+        };
+
+        // 1. EE with status_request (5) -> MUST fail closed.
+        assert_eq!(
+            run_ee_case(false, 5, &[]),
+            Err(Error::PeerMisbehaved(
+                PeerMisbehaved::DisallowedEncryptedExtension
+            ))
+        );
+        // 2. EE with signature_algorithms (13) -> MUST fail closed.
+        assert_eq!(
+            run_ee_case(false, 13, &[0x00, 0x02, 0x04, 0x03]),
+            Err(Error::PeerMisbehaved(
+                PeerMisbehaved::UnsolicitedEncryptedExtension
+            ))
+        );
+        // 3. EE with cookie (44) after HRR CH2 sent cookie -> MUST fail closed.
+        assert_eq!(
+            run_ee_case(true, 44, &[0x00, 0x03, 0xaa, 0xbb, 0xcc]),
+            Err(Error::PeerMisbehaved(
+                PeerMisbehaved::UnsolicitedEncryptedExtension
+            ))
+        );
+        // 4. EE with supported_groups (10) -> legal per RFC 8446 §4.2.7, MUST succeed!
+        assert_eq!(run_ee_case(false, 10, &[0x00, 0x02, 0x00, 0x1d]), Ok(()));
+
+        // 5. TLS 1.2 SH with status_request (5) -> legal, MUST succeed past ServerHello!
+        let tls12_profile = DfmProfile {
+            session_id_mode: DfmSessionIdMode::Empty,
+            cipher_suites: vec![DfmCipherSuiteEntry::Suite(
+                CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+            )],
+            extensions: vec![
+                DfmExtensionTemplate::ServerName,
+                DfmExtensionTemplate::ExtendedMasterSecret,
+                DfmExtensionTemplate::StatusRequest,
+                DfmExtensionTemplate::SupportedGroups(vec![DfmNamedGroupEntry::Group(
+                    NamedGroup::X25519,
+                )]),
+                DfmExtensionTemplate::EcPointFormats(vec![ECPointFormat::Uncompressed]),
+                DfmExtensionTemplate::SignatureAlgorithms(vec![DfmSignatureSchemeEntry::Scheme(
+                    SignatureScheme::ECDSA_NISTP256_SHA256,
+                )]),
+            ],
+        };
+        let cfg12 = make_dfm_client_config(
+            default_provider(),
+            &[&version::TLS12],
+            tls12_profile,
+            Vec::new(),
+        );
+        let mut c12 =
+            ClientConnection::new(cfg12, ServerName::try_from("localhost").unwrap()).unwrap();
+        let mut w12 = Vec::new();
+        c12.write_tls(&mut w12).unwrap();
+        let sh12 = Message {
+            version: ProtocolVersion::TLSv1_2,
+            payload: MessagePayload::handshake(HandshakeMessagePayload(
+                HandshakePayload::ServerHello(ServerHelloPayload {
+                    random: Random([0x18; 32]),
+                    compression_method: Compression::Null,
+                    cipher_suite: CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                    legacy_version: ProtocolVersion::TLSv1_2,
+                    session_id: SessionId::empty(),
+                    extensions: Box::new(ServerExtensions {
+                        extended_master_secret_ack: Some(()),
+                        certificate_status_request_ack: Some(()),
+                        ..ServerExtensions::default()
+                    }),
+                }),
+            )),
+        };
+        c12.read_tls(&mut sh12.into_wire_bytes().as_slice())
+            .unwrap();
+        c12.process_new_packets()
+            .expect("TLS 1.2 ServerHello with offered status_request must succeed");
+    }
+
+    #[test]
+    fn r8_alpn_length_validation_before_encoding_on_standard_and_explicit_entries() {
+        let mut profile = minimal_tls13_dfm_profile();
+        profile
+            .extensions
+            .push(DfmExtensionTemplate::Alpn);
+
+        let make_cfg = |alpn: Vec<Vec<u8>>| {
+            make_dfm_client_config(
+                default_provider(),
+                &[&version::TLS13],
+                profile.clone(),
+                alpn,
+            )
+        };
+
+        // 1. 0 B ALPN item rejected on both standard and explicit ALPN entrypoints (no panic).
+        assert!(matches!(
+            ClientConnection::new(
+                make_cfg(vec![Vec::new()]),
+                ServerName::try_from("localhost").unwrap()
+            )
+            .err(),
+            Some(Error::Dfm(DfmError::InvalidProfile(_)))
+        ));
+        assert!(matches!(
+            ClientConnection::new_with_alpn(
+                make_cfg(Vec::new()),
+                ServerName::try_from("localhost").unwrap(),
+                vec![b"h2".to_vec(), Vec::new()]
+            )
+            .err(),
+            Some(Error::Dfm(DfmError::InvalidProfile(_)))
+        ));
+
+        // 2. 256 B ALPN item rejected on both standard and explicit entrypoints (no u8 truncation).
+        assert!(matches!(
+            ClientConnection::new(
+                make_cfg(vec![vec![b'a'; 256]]),
+                ServerName::try_from("localhost").unwrap()
+            )
+            .err(),
+            Some(Error::Dfm(DfmError::InvalidProfile(_)))
+        ));
+        assert!(matches!(
+            ClientConnection::new_with_alpn(
+                make_cfg(Vec::new()),
+                ServerName::try_from("localhost").unwrap(),
+                vec![vec![b'b'; 256]]
+            )
+            .err(),
+            Some(Error::Dfm(DfmError::InvalidProfile(_)))
+        ));
+
+        // 3. Total encoded ALPN list exceeding extension u16 budget rejected (no debug_assert panic).
+        let oversized: Vec<Vec<u8>> = (0..257)
+            .map(|_| vec![b'x'; 255])
+            .collect();
+        assert_eq!(
+            ClientConnection::new(
+                make_cfg(oversized.clone()),
+                ServerName::try_from("localhost").unwrap()
+            )
+            .err(),
+            Some(Error::Dfm(DfmError::ClientHelloTooLarge))
+        );
+        assert_eq!(
+            ClientConnection::new_with_alpn(
+                make_cfg(Vec::new()),
+                ServerName::try_from("localhost").unwrap(),
+                oversized
+            )
+            .err(),
+            Some(Error::Dfm(DfmError::ClientHelloTooLarge))
+        );
+
+        // 4. UnbufferedClientConnection standard & explicit ALPN entrypoints also reject 0 B / 256 B.
+        assert!(matches!(
+            crate::client::UnbufferedClientConnection::new(
+                make_cfg(vec![Vec::new()]),
+                ServerName::try_from("localhost").unwrap()
+            )
+            .err(),
+            Some(Error::Dfm(DfmError::InvalidProfile(_)))
+        ));
+        assert!(matches!(
+            crate::client::UnbufferedClientConnection::new_with_alpn(
+                make_cfg(Vec::new()),
+                ServerName::try_from("localhost").unwrap(),
+                vec![vec![b'c'; 256]]
+            )
+            .err(),
+            Some(Error::Dfm(DfmError::InvalidProfile(_)))
+        ));
+
+        // 5. 255 B ALPN boundary succeeds with exact wire encoding.
+        let max_item = vec![b'z'; 255];
+        let mut c255 = ClientConnection::new_with_alpn(
+            make_cfg(Vec::new()),
+            ServerName::try_from("localhost").unwrap(),
+            vec![max_item.clone()],
+        )
+        .unwrap();
+        let mut w255 = Vec::new();
+        c255.write_tls(&mut w255).unwrap();
+        assert_eq!(parse_raw_client_hello(&w255).alpn(), Some(vec![max_item]));
+    }
+
+    #[test]
+    fn r9_compress_certificate_requires_matching_decompressor_and_matches_wire() {
+        // 1. Without a configured Brotli decompressor, CompressCertificate([Brotli]) MUST fail before send.
+        let mut p = minimal_tls13_dfm_profile();
+        p.extensions
+            .push(DfmExtensionTemplate::CompressCertificate(vec![
+                CertificateCompressionAlgorithm::Brotli,
+            ]));
+        let mut cfg = ClientConfig::builder_with_provider(default_provider().into())
+            .with_protocol_versions(&[&version::TLS13])
+            .unwrap()
+            .with_root_certificates(ecdsa_p256_roots())
+            .with_no_client_auth();
+        cfg.cert_decompressors.clear();
+        cfg.dfm_profile = Some(Arc::new(p));
+        assert!(matches!(
+            ClientConnection::new(Arc::new(cfg), ServerName::try_from("localhost").unwrap()).err(),
+            Some(Error::Dfm(DfmError::InvalidProfile(_)))
+        ));
+
+        // 2. With a matching CertDecompressor registered, Chrome 159 advertises Brotli on the wire,
+        //    preserves exact golden JA3/JA4, AND completes a real CompressedCertificate handshake.
+        let chrome_cfg = make_dfm_client_config(
+            default_provider(),
+            crate::DEFAULT_VERSIONS,
+            chrome_159_synthetic_profile(),
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+        );
+        let (cert_chain, key_der) = ecdsa_p256_server_cert_and_key();
+        let mut srv_cfg = ServerConfig::builder_with_provider(default_provider().into())
+            .with_protocol_versions(&[&version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(cert_chain, key_der)
+            .unwrap();
+        srv_cfg.cert_compressors = vec![&TEST_BROTLI_COMPRESSOR];
+
+        let mut client =
+            ClientConnection::new(chrome_cfg, ServerName::try_from("localhost").unwrap()).unwrap();
+        let mut server = ServerConnection::new(Arc::new(srv_cfg)).unwrap();
+        let ch_wire = transfer_client_to_server(&mut client, &mut server).unwrap();
+        let parsed = parse_raw_client_hello(&ch_wire);
+        let (ja3_canonical, ja3_digest) = parsed.ja3();
+        assert_eq!(ja3_canonical, CHROME_159_GOLDEN_JA3_CANONICAL);
+        assert_eq!(ja3_digest, CHROME_159_GOLDEN_JA3_MD5);
+        assert_eq!(parsed.ja4(), CHROME_159_GOLDEN_JA4);
+        assert_eq!(parsed.ext(27), Some(&[0x02, 0x00, 0x02][..]));
+
+        complete_handshake(&mut client, &mut server).unwrap();
+        assert_bidirectional_app_data(&mut client, &mut server);
+    }
+
+    #[test]
+    fn r10_dfm_profile_vs_no_profile_server_hello_unknown_extension() {
+        // 1. Feature `dfm` enabled, `dfm_profile: None` -> upstream behavior preserved.
+        let no_profile_cfg = ClientConfig::builder_with_provider(default_provider().into())
+            .with_protocol_versions(&[&version::TLS13])
+            .unwrap()
+            .with_root_certificates(ecdsa_p256_roots())
+            .with_no_client_auth();
+        let mut c_none = ClientConnection::new(
+            Arc::new(no_profile_cfg),
+            ServerName::try_from("localhost").unwrap(),
+        )
+        .unwrap();
+        let mut w_none = Vec::new();
+        c_none.write_tls(&mut w_none).unwrap();
+        let ch_none = parse_raw_client_hello(&w_none);
+        let sh_none = build_raw_server_hello_with_extra_ext(
+            &ch_none.session_id,
+            CipherSuite::TLS13_AES_128_GCM_SHA256,
+            true,
+            Some((NamedGroup::X25519, &[0x77; 32])),
+            u16::from(ExtensionType::EllipticCurves),
+            &[0x00, 0x02, 0x00, 0x1d],
+        );
+        c_none
+            .read_tls(&mut sh_none.as_slice())
+            .unwrap();
+        assert_ne!(
+            c_none.process_new_packets(),
+            Err(Error::PeerMisbehaved(
+                PeerMisbehaved::UnexpectedCleartextExtension
+            )),
+            "dfm_profile=None must preserve non-DFM SH unknown_extensions behavior"
+        );
+
+        // 2. Feature `dfm` enabled, `dfm_profile: Some(...)` -> unknown ext in SH rejected.
+        let dfm_cfg = make_dfm_client_config(
+            default_provider(),
+            &[&version::TLS13],
+            minimal_tls13_dfm_profile(),
+            Vec::new(),
+        );
+        let mut c_dfm =
+            ClientConnection::new(dfm_cfg, ServerName::try_from("localhost").unwrap()).unwrap();
+        let mut w_dfm = Vec::new();
+        c_dfm.write_tls(&mut w_dfm).unwrap();
+        let ch_dfm = parse_raw_client_hello(&w_dfm);
+        let sh_dfm = build_raw_server_hello_with_extra_ext(
+            &ch_dfm.session_id,
+            CipherSuite::TLS13_AES_128_GCM_SHA256,
+            true,
+            Some((NamedGroup::X25519, &[0x77; 32])),
+            u16::from(ExtensionType::EllipticCurves),
+            &[0x00, 0x02, 0x00, 0x1d],
+        );
+        c_dfm
+            .read_tls(&mut sh_dfm.as_slice())
+            .unwrap();
+        assert_eq!(
+            c_dfm.process_new_packets(),
+            Err(Error::PeerMisbehaved(
+                PeerMisbehaved::UnexpectedCleartextExtension
+            ))
+        );
     }
 }

@@ -897,12 +897,13 @@ impl State<ClientConnectionData> for ExpectServerDone<'_> {
             // Check the signature is compatible with the ciphersuite.
             let sig = &st.server_kx.kx_sig;
             // PRISMITM-DFM: Enforce SKE signature scheme was both actually offered in CH1
-            // and present in the active verifier set (reject advertise-only ML-DSA / unoffered schemes).
+            // and present in the active verifier set (reject advertise-only ML-DSA / unoffered schemes, R4).
             #[cfg(feature = "dfm")]
             if let Some(dfm) = &cx.data.dfm_offered {
-                if !dfm
-                    .active_sig_schemes
-                    .contains(&sig.scheme)
+                if crate::dfm::is_advertise_only_signature_scheme(sig.scheme)
+                    || !dfm
+                        .active_sig_schemes
+                        .contains(&sig.scheme)
                     || !st
                         .config
                         .verifier

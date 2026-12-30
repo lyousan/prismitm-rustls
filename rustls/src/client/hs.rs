@@ -244,6 +244,7 @@ impl ClientHelloInput {
             self,
             cx,
             ech_state,
+            // PRISMITM-DFM: Non-DFM path passes empty DFM key shares and false HRR group flag.
             #[cfg(feature = "dfm")]
             Vec::new(),
             #[cfg(feature = "dfm")]
@@ -257,6 +258,7 @@ impl ClientHelloInput {
 ///
 /// `retryreq` and `suite` are `None` if this is the initial
 /// ClientHello.
+// PRISMITM-DFM: Extra DFM key_share/HRR parameters require clippy::too_many_arguments allow.
 #[allow(clippy::too_many_arguments)]
 fn emit_client_hello_for_retry(
     mut transcript_buffer: HandshakeHashBuffer,
@@ -267,6 +269,7 @@ fn emit_client_hello_for_retry(
     mut input: ClientHelloInput,
     cx: &mut ClientContext<'_>,
     mut ech_state: Option<EchState>,
+    // PRISMITM-DFM: Active DFM TLS 1.3 key shares and HRR group-change flag.
     #[cfg(feature = "dfm")] dfm_key_shares: Vec<Box<dyn ActiveKeyExchange>>,
     #[cfg(feature = "dfm")] dfm_hrr_changed_group: bool,
 ) -> NextStateOrError<'static> {
@@ -288,6 +291,13 @@ fn emit_client_hello_for_retry(
             retryreq.and_then(|hrr| hrr.cookie.as_ref()),
             dfm_hrr_changed_group,
         )?;
+
+        #[cfg(feature = "logging")]
+        let (cipher_suites_len, ext_count, session_id_len) = (
+            built.cipher_suites.len(),
+            built.wire_extensions.len(),
+            input.session_id.as_ref().len(),
+        );
 
         let mut exts = Box::new(ClientExtensions::default());
         exts.dfm_wire_extensions = Some(built.wire_extensions);
@@ -319,7 +329,15 @@ fn emit_client_hello_for_retry(
             tls13::emit_fake_ccs(&mut input.sent_tls13_fake_ccs, cx.common);
         }
 
-        trace!("Sending DFM ClientHello {ch:#?}");
+        // PRISMITM-DFM: Log only redacted metadata at TRACE (never random/session_id/cookie/raw bytes, R1).
+        #[cfg(feature = "logging")]
+        trace!(
+            "Sending DFM ClientHello (retry={}, cipher_suites={}, extensions={}, session_id_len={})",
+            retryreq.is_some(),
+            cipher_suites_len,
+            ext_count,
+            session_id_len,
+        );
 
         transcript_buffer.add_message(&ch);
         cx.common.send_msg(ch, false);
@@ -663,6 +681,7 @@ fn emit_client_hello_for_retry(
         transcript_buffer,
         early_data_key_schedule,
         offered_key_share: key_share,
+        // PRISMITM-DFM: Carry DFM key_shares field on non-DFM ExpectServerHello construction.
         #[cfg(feature = "dfm")]
         dfm_key_shares,
         suite,
@@ -827,6 +846,20 @@ impl State<ClientConnectionData> for ExpectServerHello {
     {
         let server_hello =
             require_handshake_msg!(m, HandshakeType::ServerHello, HandshakePayload::ServerHello)?;
+        // PRISMITM-DFM: Log only redacted ServerHello metadata at TRACE when DfmProfile is active (R1).
+        #[cfg(feature = "dfm")]
+        if self.input.config.dfm_profile.is_some() {
+            trace!(
+                "We got DFM ServerHello (legacy_version={:?}, selected_version={:?}, cipher_suite={:?}, session_id_len={})",
+                server_hello.legacy_version,
+                server_hello.selected_version,
+                server_hello.cipher_suite,
+                server_hello.session_id.as_ref().len(),
+            );
+        } else {
+            trace!("We got ServerHello {server_hello:#?}");
+        }
+        #[cfg(not(feature = "dfm"))]
         trace!("We got ServerHello {server_hello:#?}");
 
         use crate::ProtocolVersion::{TLSv1_2, TLSv1_3};
@@ -856,6 +889,7 @@ impl State<ClientConnectionData> for ExpectServerHello {
 
         let version = match server_version {
             TLSv1_3 if tls13_supported => TLSv1_3,
+            // PRISMITM-DFM: Match against DFM-offered TLS 1.2 flag computed above.
             TLSv1_2 if tls12_supported => {
                 if cx.data.early_data.is_enabled() && cx.common.early_traffic {
                     // The client must fail with a dedicated error code if the server
@@ -910,6 +944,22 @@ impl State<ClientConnectionData> for ExpectServerHello {
             .input
             .hello
             .server_sent_unsolicited_extensions(server_hello, allowed_unsolicited)
+        {
+            return Err(cx.common.send_fatal_alert(
+                AlertDescription::UnsupportedExtension,
+                PeerMisbehaved::UnsolicitedServerHelloExtension,
+            ));
+        }
+
+        // PRISMITM-DFM: Restrict TLS 1.2 ServerHello extensions to TLS 1.2-valid extensions
+        // (reject TLS 1.3-only key_share and CH-only/unknown extensions such as supported_groups, R7).
+        #[cfg(feature = "dfm")]
+        if cx.data.dfm_offered.is_some()
+            && version == TLSv1_2
+            && (server_hello.key_share.is_some()
+                || !server_hello
+                    .unknown_extensions
+                    .is_empty())
         {
             return Err(cx.common.send_fatal_alert(
                 AlertDescription::UnsupportedExtension,
@@ -973,6 +1023,43 @@ impl State<ClientConnectionData> for ExpectServerHello {
                     match config.find_cipher_suite(selected, cx.common.protocol) {
                         Some(suite) => suite,
                         None if crate::dfm::is_advertise_only_cipher_suite(selected) => {
+                            // PRISMITM-DFM: Validate version, post-HRR suite consistency,
+                            // RFC 8446 §4.1.3 downgrade sentinel, and non-empty compatibility
+                            // session_id echo BEFORE classifying as B-05 AdvertiseOnlyCipherSuiteSelected (R2).
+                            if version != TLSv1_2 {
+                                return Err(cx.common.send_fatal_alert(
+                                    AlertDescription::IllegalParameter,
+                                    PeerMisbehaved::SelectedUnusableCipherSuiteForVersion,
+                                ));
+                            }
+                            if self.suite.is_some() {
+                                return Err(cx.common.send_fatal_alert(
+                                    AlertDescription::IllegalParameter,
+                                    PeerMisbehaved::SelectedDifferentCipherSuiteAfterRetry,
+                                ));
+                            }
+                            #[cfg(feature = "tls12")]
+                            if tls13_supported
+                                && server_hello.random.0[24..] == crate::tls12::DOWNGRADE_SENTINEL
+                            {
+                                return Err(cx.common.send_fatal_alert(
+                                    AlertDescription::IllegalParameter,
+                                    PeerMisbehaved::AttemptedDowngradeToTls12WhenTls13IsSupported,
+                                ));
+                            }
+                            if self.input.resuming.is_none()
+                                && !self
+                                    .input
+                                    .session_id
+                                    .as_ref()
+                                    .is_empty()
+                                && self.input.session_id == server_hello.session_id
+                            {
+                                return Err(cx.common.send_fatal_alert(
+                                    AlertDescription::IllegalParameter,
+                                    PeerMisbehaved::ServerEchoedCompatibilitySessionId,
+                                ));
+                            }
                             return Err(cx.common.send_fatal_alert(
                                 AlertDescription::HandshakeFailure,
                                 Error::Dfm(
@@ -1049,6 +1136,31 @@ impl State<ClientConnectionData> for ExpectServerHello {
         // handshake_traffic_secret.
         match suite {
             SupportedCipherSuite::Tls13(suite) => {
+                // PRISMITM-DFM: Pass typed OfferedKeyShares without unwrap/expect (R11).
+                let key_shares = {
+                    #[cfg(feature = "dfm")]
+                    if self.input.config.dfm_profile.is_some() {
+                        tls13::OfferedKeyShares::Dfm(self.dfm_key_shares)
+                    } else {
+                        let Some(ks) = self.offered_key_share else {
+                            return Err(cx.common.send_fatal_alert(
+                                AlertDescription::InternalError,
+                                Error::General("missing TLS 1.3 key share".into()),
+                            ));
+                        };
+                        tls13::OfferedKeyShares::Single(ks)
+                    }
+                    #[cfg(not(feature = "dfm"))]
+                    {
+                        let Some(ks) = self.offered_key_share else {
+                            return Err(cx.common.send_fatal_alert(
+                                AlertDescription::InternalError,
+                                Error::General("missing TLS 1.3 key share".into()),
+                            ));
+                        };
+                        tls13::OfferedKeyShares::Single(ks)
+                    }
+                };
                 tls13::handle_server_hello(
                     cx,
                     server_hello,
@@ -1056,10 +1168,7 @@ impl State<ClientConnectionData> for ExpectServerHello {
                     suite,
                     transcript,
                     self.early_data_key_schedule,
-                    // We always send a key share when TLS 1.3 is enabled.
-                    self.offered_key_share,
-                    #[cfg(feature = "dfm")]
-                    self.dfm_key_shares,
+                    key_shares,
                     &m,
                     self.ech_state,
                     self.input,
@@ -1095,6 +1204,27 @@ impl ExpectServerHelloOrHelloRetryRequest {
             HandshakeType::HelloRetryRequest,
             HandshakePayload::HelloRetryRequest
         )?;
+        // PRISMITM-DFM: Log only redacted HRR metadata at TRACE when DfmProfile is active (R1).
+        #[cfg(feature = "dfm")]
+        if self
+            .next
+            .input
+            .config
+            .dfm_profile
+            .is_some()
+        {
+            trace!(
+                "Got DFM HRR (cipher_suite={:?}, supported_versions={:?}, key_share={:?}, has_cookie={}, session_id_len={})",
+                hrr.cipher_suite,
+                hrr.supported_versions,
+                hrr.key_share,
+                hrr.cookie.is_some(),
+                hrr.session_id.as_ref().len(),
+            );
+        } else {
+            trace!("Got HRR {hrr:?}");
+        }
+        #[cfg(not(feature = "dfm"))]
         trace!("Got HRR {hrr:?}");
 
         cx.common.check_aligned_handshake()?;
@@ -1429,6 +1559,7 @@ impl ExpectServerHelloOrHelloRetryRequest {
             self.next.input,
             cx,
             self.next.ech_state,
+            // PRISMITM-DFM: Non-DFM HRR retry passes empty DFM key shares and false HRR group flag.
             #[cfg(feature = "dfm")]
             Vec::new(),
             #[cfg(feature = "dfm")]

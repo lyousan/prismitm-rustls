@@ -11,7 +11,7 @@ use core::fmt;
 use crate::enums::{
     CertificateCompressionAlgorithm, CipherSuite, ProtocolVersion, SignatureScheme,
 };
-use crate::msgs::enums::{ECPointFormat, NamedGroup, PskKeyExchangeMode};
+use crate::msgs::enums::{ECPointFormat, ExtensionType, NamedGroup, PskKeyExchangeMode};
 
 /// RFC 8701 GREASE 16-bit codepoints.
 pub const GREASE_VALUES: [u16; 16] = [
@@ -47,35 +47,35 @@ pub const fn is_grease(value: u16) -> bool {
 /// while failing closed with [`DfmError::AdvertiseOnlyCipherSuiteSelected`] if
 /// a peer actually selects one. Upgrade condition: never enable static RSA;
 /// only activate CBC if a future ADR explicitly authorizes legacy CBC interop.
-pub const fn is_advertise_only_cipher_suite(suite: CipherSuite) -> bool {
+pub fn is_advertise_only_cipher_suite(suite: CipherSuite) -> bool {
     matches!(
-        suite,
+        u16::from(suite),
         // 4 static RSA suites (never active: no handshake signature, ADR-0011 §7)
-        CipherSuite::TLS_RSA_WITH_AES_128_CBC_SHA // 0x002f
-            | CipherSuite::TLS_RSA_WITH_AES_256_CBC_SHA // 0x0035
-            | CipherSuite::TLS_RSA_WITH_AES_128_GCM_SHA256 // 0x009c
-            | CipherSuite::TLS_RSA_WITH_AES_256_GCM_SHA384 // 0x009d
+        0x002f // TLS_RSA_WITH_AES_128_CBC_SHA
+            | 0x0035 // TLS_RSA_WITH_AES_256_CBC_SHA
+            | 0x009c // TLS_RSA_WITH_AES_128_GCM_SHA256
+            | 0x009d // TLS_RSA_WITH_AES_256_GCM_SHA384
             // Additional static RSA CBC SHA-256 suites
-            | CipherSuite::TLS_RSA_WITH_AES_128_CBC_SHA256 // 0x003c
-            | CipherSuite::TLS_RSA_WITH_AES_256_CBC_SHA256 // 0x003d
+            | 0x003c // TLS_RSA_WITH_AES_128_CBC_SHA256
+            | 0x003d // TLS_RSA_WITH_AES_256_CBC_SHA256
             // 10+ TLS 1.2 ECDHE / DHE CBC suites
-            | CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA // 0xc009
-            | CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA // 0xc00a
-            | CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA // 0xc013
-            | CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA // 0xc014
-            | CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256 // 0xc023
-            | CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384 // 0xc024
-            | CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256 // 0xc027
-            | CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384 // 0xc028
-            | CipherSuite::TLS_DHE_DSS_WITH_AES_128_CBC_SHA // 0x0032
-            | CipherSuite::TLS_DHE_RSA_WITH_AES_128_CBC_SHA // 0x0033
-            | CipherSuite::TLS_DHE_DSS_WITH_AES_256_CBC_SHA // 0x0038
-            | CipherSuite::TLS_DHE_RSA_WITH_AES_256_CBC_SHA // 0x0039
-            | CipherSuite::TLS_DHE_RSA_WITH_AES_128_CBC_SHA256 // 0x0067
-            | CipherSuite::TLS_DHE_RSA_WITH_AES_256_CBC_SHA256 // 0x006b
-            | CipherSuite::TLS_DHE_RSA_WITH_AES_128_GCM_SHA256 // 0x009e
-            | CipherSuite::TLS_DHE_RSA_WITH_AES_256_GCM_SHA384 // 0x009f
-            | CipherSuite::TLS_RSA_WITH_3DES_EDE_CBC_SHA // 0x000a
+            | 0xc009 // TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA
+            | 0xc00a // TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA
+            | 0xc013 // TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA
+            | 0xc014 // TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA
+            | 0xc023 // TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256
+            | 0xc024 // TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384
+            | 0xc027 // TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256
+            | 0xc028 // TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384
+            | 0x0032 // TLS_DHE_DSS_WITH_AES_128_CBC_SHA
+            | 0x0033 // TLS_DHE_RSA_WITH_AES_128_CBC_SHA
+            | 0x0038 // TLS_DHE_DSS_WITH_AES_256_CBC_SHA
+            | 0x0039 // TLS_DHE_RSA_WITH_AES_256_CBC_SHA
+            | 0x0067 // TLS_DHE_RSA_WITH_AES_128_CBC_SHA256
+            | 0x006b // TLS_DHE_RSA_WITH_AES_256_CBC_SHA256
+            | 0x009e // TLS_DHE_RSA_WITH_AES_128_GCM_SHA256
+            | 0x009f // TLS_DHE_RSA_WITH_AES_256_GCM_SHA384
+            | 0x000a // TLS_RSA_WITH_3DES_EDE_CBC_SHA
     )
 }
 
@@ -88,86 +88,67 @@ pub const fn is_advertise_only_cipher_suite(suite: CipherSuite) -> bool {
 /// selected by SH/HRR/SKE). Upgrade condition: add real `SupportedKxGroup`
 /// implementations if public-web telemetry shows active negotiation requiring
 /// `P-521` or `secp256r1MLKEM768`.
-pub const fn is_advertise_only_named_group(group: NamedGroup) -> bool {
+pub fn is_advertise_only_named_group(group: NamedGroup) -> bool {
     matches!(
-        group,
-        NamedGroup::secp521r1
-            | NamedGroup::X448
-            | NamedGroup::secp256r1MLKEM768
-            | NamedGroup::MLKEM512
-            | NamedGroup::MLKEM1024
-            | NamedGroup::FFDHE2048
-            | NamedGroup::FFDHE3072
-            | NamedGroup::FFDHE4096
-            | NamedGroup::FFDHE6144
-            | NamedGroup::FFDHE8192
-            | NamedGroup::Unknown(0x6399) // X25519Kyber768Draft00
-            | NamedGroup::Unknown(0xfe30) // Obsolete Kyber draft
-            | NamedGroup::Unknown(0xfe31) // P256Kyber768Draft00 / obsolete Kyber draft
-            | NamedGroup::Unknown(0xfe32) // Obsolete Kyber draft
+        u16::from(group),
+        0x0019 // secp521r1
+            | 0x001e // X448
+            | 0x11eb // secp256r1MLKEM768
+            | 0x0200 // MLKEM512
+            | 0x0202 // MLKEM1024
+            | 0x0100 // FFDHE2048
+            | 0x0101 // FFDHE3072
+            | 0x0102 // FFDHE4096
+            | 0x0103 // FFDHE6144
+            | 0x0104 // FFDHE8192
+            | 0x6399 // X25519Kyber768Draft00
+            | 0xfe30 // Obsolete Kyber draft
+            | 0xfe31 // P256Kyber768Draft00 / obsolete Kyber draft
+            | 0xfe32 // Obsolete Kyber draft
     )
 }
 
 /// Returns `true` if `scheme` is an allowed advertise-only signature scheme
 /// (post-quantum `ML-DSA` `0x0904`–`0x0906`, legacy browser-advertised schemes).
 ///
+/// Matched by wire `u16` codepoint so named enum variants (`SignatureScheme::ML_DSA_44`)
+/// and raw `SignatureScheme::Unknown(0x0904)` are treated identically.
+///
 /// ponytail: `ML-DSA` (`0x0904`–`0x0906`) and legacy SHA-1 / Ed448 schemes are
 /// not backed by `ring`'s `WebPkiSupportedAlgorithms` and remain advertise-only
 /// (fail-closed if selected in SKE or CertificateVerify). Upgrade condition:
 /// wire real pure-Rust ML-DSA verification once servers negotiate ML-DSA
 /// certificates widely on the public web.
-pub const fn is_advertise_only_signature_scheme(scheme: SignatureScheme) -> bool {
+pub fn is_advertise_only_signature_scheme(scheme: SignatureScheme) -> bool {
     matches!(
-        scheme,
-        SignatureScheme::Unknown(0x0904) // mldsa44
-            | SignatureScheme::Unknown(0x0905) // mldsa65
-            | SignatureScheme::Unknown(0x0906) // mldsa87
-            | SignatureScheme::RSA_PKCS1_SHA1 // 0x0201
-            | SignatureScheme::ECDSA_SHA1_Legacy // 0x0203
-            | SignatureScheme::ED448 // 0x0808
+        u16::from(scheme),
+        0x0904 // ML_DSA_44 (mldsa44)
+            | 0x0905 // ML_DSA_65 (mldsa65)
+            | 0x0906 // ML_DSA_87 (mldsa87)
+            | 0x0201 // RSA_PKCS1_SHA1
+            | 0x0203 // ECDSA_SHA1_Legacy
+            | 0x0808 // ED448
     )
 }
 
 /// Returns `true` if extension type `typ` is blacklisted from
-/// [`DfmExtensionTemplate::Raw`] passthrough (GREASE, state/resumption/ECH
-/// extensions `35`/`41`/`42`/`65037`, and all rustls-managed or reserved L2
-/// extensions).
-pub const fn is_disallowed_raw_extension(typ: u16) -> bool {
+/// [`DfmExtensionTemplate::Raw`] passthrough (GREASE, all known rustls
+/// [`ExtensionType`] variants including state/resumption/ECH extensions
+/// `35`/`41`/`42`/`65037`, and reserved/L2-managed extension IDs such as
+/// `28`, `34`, `17513`, `17613`).
+pub fn is_disallowed_raw_extension(typ: u16) -> bool {
     if is_grease(typ) {
+        return true;
+    }
+    if !matches!(ExtensionType::from(typ), ExtensionType::Unknown(_)) {
         return true;
     }
     matches!(
         typ,
-        0 // server_name
-            | 5 // status_request
-            | 10 // supported_groups
-            | 11 // ec_point_formats
-            | 13 // signature_algorithms
-            | 16 // alpn
-            | 18 // signed_certificate_timestamp
-            | 19 // client_certificate_type
-            | 20 // server_certificate_type
-            | 21 // padding
-            | 23 // extended_master_secret
-            | 27 // compress_certificate
-            | 28 // record_size_limit
-            | 35 // session_ticket (C-09 blacklist)
-            | 41 // pre_shared_key (C-09 blacklist)
-            | 42 // early_data (C-09 blacklist)
-            | 43 // supported_versions
-            | 44 // cookie
-            | 45 // psk_key_exchange_modes
-            | 47 // certificate_authorities
-            | 50 // signature_algorithms_cert
-            | 51 // key_share
-            | 57 // quic_transport_parameters
-            | 58 // ticket_request
-            | 17513 // application_settings_old (ALPS)
-            | 17613 // application_settings (ALPS)
-            | 64768 // ech_outer_extensions (0xfd00)
-            | 65037 // encrypted_client_hello (0xfe0d, C-09 blacklist)
-            | 65281 // renegotiation_info (0xff01)
-            | 65445 // quic_transport_parameters_draft (0xffa5)
+        28 // record_size_limit (L2 forward slot)
+            | 34 // delegated_credential (RFC 9345, reserved)
+            | 17513 // application_settings_old (ALPS L2 forward slot)
+            | 17613 // application_settings (ALPS L2 forward slot)
     )
 }
 

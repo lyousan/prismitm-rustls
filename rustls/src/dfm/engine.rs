@@ -4,6 +4,7 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeSet;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::fmt;
 
 use pki_types::ServerName;
 
@@ -35,12 +36,25 @@ const PADDING_MAX_TRIGGER_LEN: usize = 511;
 const PADDING_TARGET_MIN_LEN: usize = 512;
 
 /// Finalized exact-order wire extensions attached to `ClientExtensions`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct DfmWireExtensions {
     entries: Vec<(u16, Vec<u8>)>,
 }
 
+impl fmt::Debug for DfmWireExtensions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DfmWireExtensions")
+            .field("count", &self.entries.len())
+            .finish()
+    }
+}
+
 impl DfmWireExtensions {
+    #[cfg(feature = "logging")]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
     pub(crate) fn encode(&self, bytes: &mut Vec<u8>) {
         if self.entries.is_empty() {
             return;
@@ -63,22 +77,52 @@ impl DfmWireExtensions {
 
 /// Per-connection GREASE codepoints drawn freshly from `SecureRandom` and
 /// reused verbatim across HRR CH1 -> CH2.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct DfmGreaseState {
-    pub(crate) cipher_suite: u16,
-    pub(crate) supported_group: u16,
-    pub(crate) supported_version: u16,
-    pub(crate) signature_algorithm: u16,
+    pub(crate) cipher_suites: Vec<u16>,
+    pub(crate) supported_groups: Vec<u16>,
+    pub(crate) supported_versions: Vec<u16>,
+    pub(crate) signature_algorithms: Vec<u16>,
     pub(crate) extension_types: Vec<u16>,
+}
+
+impl fmt::Debug for DfmGreaseState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DfmGreaseState")
+            .field("cipher_suite_slots", &self.cipher_suites.len())
+            .field("supported_group_slots", &self.supported_groups.len())
+            .field("supported_version_slots", &self.supported_versions.len())
+            .field(
+                "signature_algorithm_slots",
+                &self.signature_algorithms.len(),
+            )
+            .field("extension_slots", &self.extension_types.len())
+            .finish()
+    }
 }
 
 /// Per-connection DFM handshake state created once in `ClientHelloInput::new`
 /// and reused across HRR CH1 -> CH2.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct DfmConnectionState {
     pub(crate) grease: DfmGreaseState,
     /// Fresh per-connection ECH GREASE wire body (reused verbatim in HRR CH2).
     pub(crate) ech_grease_body: Option<Vec<u8>>,
+}
+
+impl fmt::Debug for DfmConnectionState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DfmConnectionState")
+            .field("grease", &self.grease)
+            .field(
+                "ech_grease_len",
+                &self
+                    .ech_grease_body
+                    .as_ref()
+                    .map(Vec::len),
+            )
+            .finish()
+    }
 }
 
 /// Snapshot of actually offered active DFM parameters stored on
@@ -99,6 +143,9 @@ pub(crate) struct ValidatedDfmPlan {
     pub(crate) active_groups: Vec<NamedGroup>,
     pub(crate) active_sig_schemes: Vec<SignatureScheme>,
     pub(crate) initial_key_share_groups: Vec<NamedGroup>,
+    /// Maps each `DfmKeyShareEntry::Grease` in template order to its matched
+    /// `DfmNamedGroupEntry::Grease` slot index in `supported_groups`.
+    pub(crate) key_share_grease_slots: Vec<usize>,
     pub(crate) offered_cert_compression_algs: Vec<CertificateCompressionAlgorithm>,
     pub(crate) offered_renegotiation_scsv: bool,
 }
@@ -113,40 +160,106 @@ pub(crate) struct BuiltDfmClientHello {
     pub(crate) snapshot: DfmOfferedSnapshot,
 }
 
+fn draw_distinct_grease_from(raw: &[u8]) -> Vec<u16> {
+    let mut remaining: Vec<u16> = GREASE_VALUES.to_vec();
+    let mut out = Vec::with_capacity(raw.len());
+    for &byte in raw {
+        let idx = usize::from(byte) % remaining.len();
+        out.push(remaining.remove(idx));
+    }
+    out
+}
+
 impl DfmConnectionState {
     pub(crate) fn new(
         profile: &DfmProfile,
         secure_random: &dyn SecureRandom,
     ) -> Result<Self, Error> {
+        let grease_suite_count = profile
+            .cipher_suites
+            .iter()
+            .filter(|e| matches!(e, DfmCipherSuiteEntry::Grease))
+            .count();
+        let grease_group_count = profile
+            .extensions
+            .iter()
+            .find_map(|e| match e {
+                DfmExtensionTemplate::SupportedGroups(groups) => Some(
+                    groups
+                        .iter()
+                        .filter(|g| matches!(g, DfmNamedGroupEntry::Grease))
+                        .count(),
+                ),
+                _ => None,
+            })
+            .unwrap_or(0);
+        let grease_version_count = profile
+            .extensions
+            .iter()
+            .find_map(|e| match e {
+                DfmExtensionTemplate::SupportedVersions(versions) => Some(
+                    versions
+                        .iter()
+                        .filter(|v| matches!(v, DfmVersionEntry::Grease))
+                        .count(),
+                ),
+                _ => None,
+            })
+            .unwrap_or(0);
+        let grease_sig_count = profile
+            .extensions
+            .iter()
+            .find_map(|e| match e {
+                DfmExtensionTemplate::SignatureAlgorithms(schemes) => Some(
+                    schemes
+                        .iter()
+                        .filter(|s| matches!(s, DfmSignatureSchemeEntry::Grease))
+                        .count(),
+                ),
+                _ => None,
+            })
+            .unwrap_or(0);
         let grease_ext_count = profile
             .extensions
             .iter()
             .filter(|e| matches!(e, DfmExtensionTemplate::Grease { .. }))
             .count();
 
-        if grease_ext_count > GREASE_VALUES.len() {
-            return Err(DfmError::InvalidProfile("too many GREASE extension slots").into());
+        if grease_suite_count > GREASE_VALUES.len()
+            || grease_group_count > GREASE_VALUES.len()
+            || grease_version_count > GREASE_VALUES.len()
+            || grease_sig_count > GREASE_VALUES.len()
+            || grease_ext_count > GREASE_VALUES.len()
+        {
+            return Err(DfmError::InvalidProfile("too many GREASE slots in a single list").into());
         }
 
-        // Draw fresh random bytes for every GREASE site on this connection.
-        // Each site draws independently from the 16-entry GREASE table; multiple
-        // GREASE extension slots within the same ClientHello are kept distinct
-        // to avoid duplicate extension IDs while allowing natural cross-connection
-        // collisions across independent handshakes (C-05).
-        let mut raw = vec![0u8; 4 + grease_ext_count];
-        secure_random.fill(&mut raw)?;
-
-        let cipher_suite = GREASE_VALUES[usize::from(raw[0] & 0x0f)];
-        let supported_group = GREASE_VALUES[usize::from(raw[1] & 0x0f)];
-        let supported_version = GREASE_VALUES[usize::from(raw[2] & 0x0f)];
-        let signature_algorithm = GREASE_VALUES[usize::from(raw[3] & 0x0f)];
-
-        let mut remaining: Vec<u16> = GREASE_VALUES.to_vec();
-        let mut extension_types = Vec::with_capacity(grease_ext_count);
-        for &byte in &raw[4..] {
-            let idx = usize::from(byte) % remaining.len();
-            extension_types.push(remaining.remove(idx));
+        // Draw fresh random bytes for every GREASE slot on this connection.
+        // Multiple GREASE slots within the same offered list are sampled without
+        // replacement so no list contains duplicate codepoints, while independent
+        // connections draw independently and naturally allow cross-connection collisions.
+        let total = grease_suite_count
+            + grease_group_count
+            + grease_version_count
+            + grease_sig_count
+            + grease_ext_count;
+        let mut raw = vec![0u8; total];
+        if !raw.is_empty() {
+            secure_random.fill(&mut raw)?;
         }
+
+        let mut offset = 0usize;
+        let cipher_suites = draw_distinct_grease_from(&raw[offset..offset + grease_suite_count]);
+        offset += grease_suite_count;
+        let supported_groups = draw_distinct_grease_from(&raw[offset..offset + grease_group_count]);
+        offset += grease_group_count;
+        let supported_versions =
+            draw_distinct_grease_from(&raw[offset..offset + grease_version_count]);
+        offset += grease_version_count;
+        let signature_algorithms =
+            draw_distinct_grease_from(&raw[offset..offset + grease_sig_count]);
+        offset += grease_sig_count;
+        let extension_types = draw_distinct_grease_from(&raw[offset..offset + grease_ext_count]);
 
         let ech_grease_body = match profile
             .extensions
@@ -161,15 +274,40 @@ impl DfmConnectionState {
 
         Ok(Self {
             grease: DfmGreaseState {
-                cipher_suite,
-                supported_group,
-                supported_version,
-                signature_algorithm,
+                cipher_suites,
+                supported_groups,
+                supported_versions,
+                signature_algorithms,
                 extension_types,
             },
             ech_grease_body,
         })
     }
+}
+
+/// Validates ALPN protocol entries BEFORE conversion to `ProtocolName` / wire encoding (R8).
+///
+/// An empty outer slice means no ALPN extension will be emitted. When non-empty,
+/// every entry must be `1..=255` bytes (RFC 7301 §3.1) and the encoded
+/// `ProtocolNameList` plus its 2-byte list header must fit within a single TLS
+/// extension (`<= u16::MAX`).
+pub(crate) fn validate_alpn_protocols(alpn_protocols: &[Vec<u8>]) -> Result<(), Error> {
+    if alpn_protocols.is_empty() {
+        return Ok(());
+    }
+    let mut total = 0usize;
+    for proto in alpn_protocols {
+        if proto.is_empty() || proto.len() > usize::from(u8::MAX) {
+            return Err(DfmError::InvalidProfile("invalid ALPN protocol length").into());
+        }
+        total = total
+            .checked_add(1 + proto.len())
+            .ok_or(DfmError::ClientHelloTooLarge)?;
+        if total > usize::from(u16::MAX) - 2 {
+            return Err(DfmError::ClientHelloTooLarge.into());
+        }
+    }
+    Ok(())
 }
 
 fn generate_ech_grease_body(
@@ -222,6 +360,7 @@ pub(crate) fn validate_profile(
 
     // 1. Inspect extensions for duplicate structural slots, raw guardrails, and offered versions.
     let mut seen_non_grease_ext_ids: BTreeSet<u16> = BTreeSet::new();
+    let mut grease_ext_slots = 0usize;
     let mut versions_entry: Option<&[DfmVersionEntry]> = None;
     let mut groups_entry: Option<&[DfmNamedGroupEntry]> = None;
     let mut sigalgs_entry: Option<&[DfmSignatureSchemeEntry]> = None;
@@ -231,6 +370,10 @@ pub(crate) fn validate_profile(
     for ext in &profile.extensions {
         match ext {
             DfmExtensionTemplate::Grease { payload_len } => {
+                grease_ext_slots += 1;
+                if grease_ext_slots > GREASE_VALUES.len() {
+                    return Err(DfmError::InvalidProfile("too many GREASE extension slots").into());
+                }
                 if usize::from(*payload_len) > MAX_GREASE_EXTENSION_PAYLOAD_LEN {
                     return Err(
                         DfmError::InvalidProfile("GREASE extension payload too large").into(),
@@ -302,7 +445,7 @@ pub(crate) fn validate_profile(
                             }
                             total = total.saturating_add(1 + proto.len());
                         }
-                        if total > usize::from(u16::MAX) {
+                        if total > usize::from(u16::MAX) - 2 {
                             return Err(DfmError::ClientHelloTooLarge.into());
                         }
                     }
@@ -326,10 +469,19 @@ pub(crate) fn validate_profile(
         }
         let mut tls12 = false;
         let mut tls13 = false;
+        let mut grease_version_slots = 0usize;
         let mut seen_versions: BTreeSet<u16> = BTreeSet::new();
         for entry in v_list {
             match entry {
-                DfmVersionEntry::Grease => {}
+                DfmVersionEntry::Grease => {
+                    grease_version_slots += 1;
+                    if grease_version_slots > GREASE_VALUES.len() {
+                        return Err(DfmError::InvalidProfile(
+                            "too many GREASE supported_versions slots",
+                        )
+                        .into());
+                    }
+                }
                 DfmVersionEntry::Version(v) => {
                     if is_grease(u16::from(*v)) {
                         return Err(DfmError::InvalidProfile(
@@ -396,6 +548,7 @@ pub(crate) fn validate_profile(
         return Err(DfmError::InvalidProfile("invalid cipher_suites length").into());
     }
     let mut seen_suites: BTreeSet<u16> = BTreeSet::new();
+    let mut grease_suite_slots = 0usize;
     let mut active_tls13_suites = 0usize;
     let mut active_tls12_suites = 0usize;
     let mut active_tls12_ecdhe = false;
@@ -403,20 +556,28 @@ pub(crate) fn validate_profile(
 
     for entry in &profile.cipher_suites {
         match entry {
-            DfmCipherSuiteEntry::Grease => {}
+            DfmCipherSuiteEntry::Grease => {
+                grease_suite_slots += 1;
+                if grease_suite_slots > GREASE_VALUES.len() {
+                    return Err(
+                        DfmError::InvalidProfile("too many GREASE cipher_suite slots").into(),
+                    );
+                }
+            }
             DfmCipherSuiteEntry::Suite(suite) => {
                 let raw_id = u16::from(*suite);
+                let canonical_suite = CipherSuite::from(raw_id);
                 if is_grease(raw_id) {
-                    return Err(DfmError::InvalidCipherSuite(*suite).into());
+                    return Err(DfmError::InvalidCipherSuite(canonical_suite).into());
                 }
                 if !seen_suites.insert(raw_id) {
-                    return Err(DfmError::DuplicateCipherSuite(*suite).into());
+                    return Err(DfmError::DuplicateCipherSuite(canonical_suite).into());
                 }
-                if *suite == CipherSuite::TLS_EMPTY_RENEGOTIATION_INFO_SCSV {
+                if canonical_suite == CipherSuite::TLS_EMPTY_RENEGOTIATION_INFO_SCSV {
                     offered_renegotiation_scsv = true;
                     continue;
                 }
-                if let Some(active) = config.find_cipher_suite(*suite, protocol) {
+                if let Some(active) = config.find_cipher_suite(canonical_suite, protocol) {
                     match active.version().version {
                         ProtocolVersion::TLSv1_3 if versions.tls13 => {
                             active_tls13_suites += 1;
@@ -434,8 +595,8 @@ pub(crate) fn validate_profile(
                             // Suite is in provider, but its TLS version isn't offered in this profile.
                         }
                     }
-                } else if !is_advertise_only_cipher_suite(*suite) {
-                    return Err(DfmError::InvalidCipherSuite(*suite).into());
+                } else if !is_advertise_only_cipher_suite(canonical_suite) {
+                    return Err(DfmError::InvalidCipherSuite(canonical_suite).into());
                 }
             }
         }
@@ -447,7 +608,7 @@ pub(crate) fn validate_profile(
 
     // 4. Validate supported_groups.
     let mut active_groups = Vec::new();
-    let mut groups_has_grease = false;
+    let mut grease_group_slots = 0usize;
     let mut all_offered_groups: BTreeSet<u16> = BTreeSet::new();
 
     if let Some(g_list) = groups_entry {
@@ -456,9 +617,18 @@ pub(crate) fn validate_profile(
         }
         for entry in g_list {
             match entry {
-                DfmNamedGroupEntry::Grease => groups_has_grease = true,
+                DfmNamedGroupEntry::Grease => {
+                    grease_group_slots += 1;
+                    if grease_group_slots > GREASE_VALUES.len() {
+                        return Err(DfmError::InvalidProfile(
+                            "too many GREASE supported_groups slots",
+                        )
+                        .into());
+                    }
+                }
                 DfmNamedGroupEntry::Group(group) => {
                     let raw_id = u16::from(*group);
+                    let canonical_group = NamedGroup::from(raw_id);
                     if is_grease(raw_id) {
                         return Err(DfmError::InvalidProfile(
                             "use DfmNamedGroupEntry::Grease for GREASE",
@@ -470,15 +640,15 @@ pub(crate) fn validate_profile(
                     }
                     let active_for_any = (versions.tls13
                         && config
-                            .find_kx_group(*group, ProtocolVersion::TLSv1_3)
+                            .find_kx_group(canonical_group, ProtocolVersion::TLSv1_3)
                             .is_some())
                         || (versions.tls12
                             && config
-                                .find_kx_group(*group, ProtocolVersion::TLSv1_2)
+                                .find_kx_group(canonical_group, ProtocolVersion::TLSv1_2)
                                 .is_some());
                     if active_for_any {
-                        active_groups.push(*group);
-                    } else if !is_advertise_only_named_group(*group) {
+                        active_groups.push(canonical_group);
+                    } else if !is_advertise_only_named_group(canonical_group) {
                         return Err(DfmError::InvalidProfile("unsupported named group").into());
                     }
                 }
@@ -508,30 +678,48 @@ pub(crate) fn validate_profile(
         return Err(DfmError::InvalidProfile("no active TLS 1.2 named group offered").into());
     }
 
-    // 5. Validate key_share entries.
+    // 5. Validate key_share entries as an exact RFC 8446 §4.2.8 same-order subsequence
+    //    of supported_groups (including GREASE slot correspondence per RFC 8701 §3.1).
     let mut initial_key_share_groups = Vec::new();
+    let mut key_share_grease_slots = Vec::new();
     match (versions.tls13, key_shares_entry) {
         (true, Some(ks_list)) => {
+            let g_list = groups_entry.ok_or(DfmError::InvalidProfile(
+                "supported_groups extension required",
+            ))?;
             let mut seen_ks: BTreeSet<u16> = BTreeSet::new();
-            let mut seen_grease = false;
+            let mut sg_cursor = 0usize;
+            let mut sg_grease_seen = 0usize;
             for entry in ks_list {
                 match entry {
                     DfmKeyShareEntry::Grease => {
-                        if seen_grease {
-                            return Err(
-                                DfmError::InvalidProfile("duplicate GREASE key_share").into()
-                            );
-                        }
-                        if !groups_has_grease {
+                        if grease_group_slots == 0 {
                             return Err(DfmError::InvalidProfile(
                                 "GREASE key_share requires GREASE in supported_groups",
                             )
                             .into());
                         }
-                        seen_grease = true;
+                        let mut matched_slot = None;
+                        while sg_cursor < g_list.len() {
+                            let is_g = matches!(g_list[sg_cursor], DfmNamedGroupEntry::Grease);
+                            sg_cursor += 1;
+                            if is_g {
+                                matched_slot = Some(sg_grease_seen);
+                                sg_grease_seen += 1;
+                                break;
+                            }
+                        }
+                        let Some(slot) = matched_slot else {
+                            return Err(DfmError::InvalidProfile(
+                                "key_share entries must follow supported_groups order",
+                            )
+                            .into());
+                        };
+                        key_share_grease_slots.push(slot);
                     }
                     DfmKeyShareEntry::Group(group) => {
                         let raw_id = u16::from(*group);
+                        let canonical_group = NamedGroup::from(raw_id);
                         if is_grease(raw_id) {
                             return Err(DfmError::InvalidProfile(
                                 "use DfmKeyShareEntry::Grease for GREASE",
@@ -550,7 +738,7 @@ pub(crate) fn validate_profile(
                             .into());
                         }
                         if config
-                            .find_kx_group(*group, ProtocolVersion::TLSv1_3)
+                            .find_kx_group(canonical_group, ProtocolVersion::TLSv1_3)
                             .is_none()
                         {
                             return Err(DfmError::InvalidProfile(
@@ -558,7 +746,26 @@ pub(crate) fn validate_profile(
                             )
                             .into());
                         }
-                        initial_key_share_groups.push(*group);
+                        let mut found = false;
+                        while sg_cursor < g_list.len() {
+                            let item = g_list[sg_cursor];
+                            sg_cursor += 1;
+                            match item {
+                                DfmNamedGroupEntry::Grease => sg_grease_seen += 1,
+                                DfmNamedGroupEntry::Group(g) if u16::from(g) == raw_id => {
+                                    found = true;
+                                    break;
+                                }
+                                DfmNamedGroupEntry::Group(_) => {}
+                            }
+                        }
+                        if !found {
+                            return Err(DfmError::InvalidProfile(
+                                "key_share entries must follow supported_groups order",
+                            )
+                            .into());
+                        }
+                        initial_key_share_groups.push(canonical_group);
                     }
                 }
             }
@@ -593,12 +800,22 @@ pub(crate) fn validate_profile(
         return Err(DfmError::InvalidProfile("invalid signature_algorithms length").into());
     }
     let mut seen_sigs: BTreeSet<u16> = BTreeSet::new();
+    let mut grease_sig_slots = 0usize;
     let mut active_sig_schemes = Vec::new();
     for entry in sig_list {
         match entry {
-            DfmSignatureSchemeEntry::Grease => {}
+            DfmSignatureSchemeEntry::Grease => {
+                grease_sig_slots += 1;
+                if grease_sig_slots > GREASE_VALUES.len() {
+                    return Err(DfmError::InvalidProfile(
+                        "too many GREASE signature_algorithms slots",
+                    )
+                    .into());
+                }
+            }
             DfmSignatureSchemeEntry::Scheme(scheme) => {
                 let raw_id = u16::from(*scheme);
+                let canonical_scheme = SignatureScheme::from(raw_id);
                 if is_grease(raw_id) {
                     return Err(DfmError::InvalidProfile(
                         "use DfmSignatureSchemeEntry::Grease for GREASE",
@@ -608,9 +825,16 @@ pub(crate) fn validate_profile(
                 if !seen_sigs.insert(raw_id) {
                     return Err(DfmError::InvalidProfile("duplicate signature scheme").into());
                 }
-                if verifier_schemes.contains(scheme) {
-                    active_sig_schemes.push(*scheme);
-                } else if !is_advertise_only_signature_scheme(*scheme) {
+                // Enforce advertise-only policy by wire codepoint BEFORE checking verifier support
+                // so advertise-only schemes (e.g. ML-DSA 0x0904-0x0906) never enter active_sig_schemes (R4).
+                if is_advertise_only_signature_scheme(canonical_scheme) {
+                    // Advertise-only: permitted on wire, rejected if peer selects in SKE / CV.
+                } else if verifier_schemes
+                    .iter()
+                    .any(|v| u16::from(*v) == raw_id)
+                {
+                    active_sig_schemes.push(canonical_scheme);
+                } else {
                     return Err(DfmError::InvalidProfile("unsupported signature scheme").into());
                 }
             }
@@ -620,9 +844,14 @@ pub(crate) fn validate_profile(
         return Err(DfmError::InvalidProfile("no active signature schemes offered").into());
     }
 
-    // 7. Validate CompressCertificate L2 slot if present.
+    // 7. Validate CompressCertificate L2 slot if present (RFC 8879 §3-4, R9).
+    //    Every advertised compression algorithm must be backed by a configured
+    //    CertDecompressor so the wire offer and acceptable set never diverge.
     let mut offered_cert_compression_algs = Vec::new();
     if let Some(algs) = cert_comp_entry {
+        if !versions.tls13 {
+            return Err(DfmError::InvalidProfile("compress_certificate requires TLS 1.3").into());
+        }
         if algs.is_empty() || algs.len() > 127 {
             return Err(DfmError::InvalidProfile("invalid compress_certificate length").into());
         }
@@ -633,14 +862,17 @@ pub(crate) fn validate_profile(
                     DfmError::InvalidProfile("duplicate compress_certificate algorithm").into(),
                 );
             }
-            if versions.tls13
-                && config
-                    .cert_decompressors
-                    .iter()
-                    .any(|dec| dec.algorithm() == *alg)
+            if !config
+                .cert_decompressors
+                .iter()
+                .any(|dec| dec.algorithm() == *alg)
             {
-                offered_cert_compression_algs.push(*alg);
+                return Err(DfmError::InvalidProfile(
+                    "compress_certificate algorithm lacks configured decompressor",
+                )
+                .into());
             }
+            offered_cert_compression_algs.push(*alg);
         }
     }
 
@@ -649,6 +881,7 @@ pub(crate) fn validate_profile(
         active_groups,
         active_sig_schemes,
         initial_key_share_groups,
+        key_share_grease_slots,
         offered_cert_compression_algs,
         offered_renegotiation_scsv,
     })
@@ -695,15 +928,30 @@ pub(crate) fn build_client_hello(
 ) -> Result<BuiltDfmClientHello, Error> {
     let plan = validate_profile(profile, config, protocol)?;
 
-    // 1. Finalize cipher suites in exact template order.
+    // 1. Finalize cipher suites in exact template order and verify final uniqueness.
     let mut cipher_suites = Vec::with_capacity(profile.cipher_suites.len());
+    let mut final_suites: BTreeSet<u16> = BTreeSet::new();
+    let mut grease_suite_cursor = 0usize;
     for entry in &profile.cipher_suites {
-        match entry {
+        let suite = match entry {
             DfmCipherSuiteEntry::Grease => {
-                cipher_suites.push(CipherSuite::from(state.grease.cipher_suite));
+                let id = state
+                    .grease
+                    .cipher_suites
+                    .get(grease_suite_cursor)
+                    .copied()
+                    .ok_or(DfmError::InvalidProfile(
+                        "GREASE cipher_suite cursor overflow",
+                    ))?;
+                grease_suite_cursor += 1;
+                CipherSuite::from(id)
             }
-            DfmCipherSuiteEntry::Suite(suite) => cipher_suites.push(*suite),
+            DfmCipherSuiteEntry::Suite(suite) => *suite,
+        };
+        if !final_suites.insert(u16::from(suite)) {
+            return Err(DfmError::DuplicateCipherSuite(suite).into());
         }
+        cipher_suites.push(suite);
     }
 
     // 2. Finalize extensions in exact template order (deferring Padding until length is known).
@@ -740,19 +988,34 @@ pub(crate) fn build_client_hello(
                 let mut body = Vec::new();
                 CertificateStatusRequest::build_ocsp().encode(&mut body);
                 encoded_exts.push((u16::from(ExtensionType::StatusRequest), body));
+                // Permitted in TLS 1.2 ServerHello; TLS 1.3 EncryptedExtensions explicitly rejects it (R7).
                 sent_extensions.push(ExtensionType::StatusRequest);
             }
             DfmExtensionTemplate::SupportedGroups(groups) => {
                 let mut body = Vec::with_capacity(2 + groups.len() * 2);
                 ((groups.len() * 2) as u16).encode(&mut body);
+                let mut grease_group_cursor = 0usize;
+                let mut final_groups: BTreeSet<u16> = BTreeSet::new();
                 for g in groups {
-                    match g {
-                        DfmNamedGroupEntry::Grease => state
-                            .grease
-                            .supported_group
-                            .encode(&mut body),
-                        DfmNamedGroupEntry::Group(group) => group.encode(&mut body),
+                    let wire_id = match g {
+                        DfmNamedGroupEntry::Grease => {
+                            let id = state
+                                .grease
+                                .supported_groups
+                                .get(grease_group_cursor)
+                                .copied()
+                                .ok_or(DfmError::InvalidProfile(
+                                    "GREASE supported_groups cursor overflow",
+                                ))?;
+                            grease_group_cursor += 1;
+                            id
+                        }
+                        DfmNamedGroupEntry::Group(group) => u16::from(*group),
+                    };
+                    if !final_groups.insert(wire_id) {
+                        return Err(DfmError::InvalidProfile("duplicate supported_group").into());
                     }
+                    wire_id.encode(&mut body);
                 }
                 encoded_exts.push((u16::from(ExtensionType::EllipticCurves), body));
                 sent_extensions.push(ExtensionType::EllipticCurves);
@@ -769,24 +1032,52 @@ pub(crate) fn build_client_hello(
             DfmExtensionTemplate::SignatureAlgorithms(schemes) => {
                 let mut body = Vec::with_capacity(2 + schemes.len() * 2);
                 ((schemes.len() * 2) as u16).encode(&mut body);
+                let mut grease_sig_cursor = 0usize;
+                let mut final_sigs: BTreeSet<u16> = BTreeSet::new();
                 for s in schemes {
-                    match s {
+                    let wire_id = match s {
                         DfmSignatureSchemeEntry::Grease => {
-                            state
+                            let id = state
                                 .grease
-                                .signature_algorithm
-                                .encode(&mut body);
+                                .signature_algorithms
+                                .get(grease_sig_cursor)
+                                .copied()
+                                .ok_or(DfmError::InvalidProfile(
+                                    "GREASE signature_algorithms cursor overflow",
+                                ))?;
+                            grease_sig_cursor += 1;
+                            id
                         }
-                        DfmSignatureSchemeEntry::Scheme(scheme) => scheme.encode(&mut body),
+                        DfmSignatureSchemeEntry::Scheme(scheme) => u16::from(*scheme),
+                    };
+                    if !final_sigs.insert(wire_id) {
+                        return Err(DfmError::InvalidProfile("duplicate signature scheme").into());
                     }
+                    wire_id.encode(&mut body);
                 }
+                // RFC 8446 §4.2: signature_algorithms is CH/CR-only, never valid in SH or EE (R7).
                 encoded_exts.push((u16::from(ExtensionType::SignatureAlgorithms), body));
-                sent_extensions.push(ExtensionType::SignatureAlgorithms);
             }
             DfmExtensionTemplate::Alpn => {
                 if let Some(protocols) = &extra_exts.protocols {
                     if !protocols.is_empty() {
-                        let mut body = Vec::new();
+                        let mut list_len = 0usize;
+                        for proto in protocols {
+                            let len = proto.as_ref().len();
+                            if len == 0 || len > usize::from(u8::MAX) {
+                                return Err(DfmError::InvalidProfile(
+                                    "invalid ALPN protocol length",
+                                )
+                                .into());
+                            }
+                            list_len = list_len
+                                .checked_add(1 + len)
+                                .ok_or(DfmError::ClientHelloTooLarge)?;
+                            if list_len > usize::from(u16::MAX) - 2 {
+                                return Err(DfmError::ClientHelloTooLarge.into());
+                            }
+                        }
+                        let mut body = Vec::with_capacity(2 + list_len);
                         protocols.encode(&mut body);
                         encoded_exts.push((u16::from(ExtensionType::ALProtocolNegotiation), body));
                         sent_extensions.push(ExtensionType::ALProtocolNegotiation);
@@ -805,7 +1096,9 @@ pub(crate) fn build_client_hello(
                 encoded_exts.push((u16::from(ExtensionType::ExtendedMasterSecret), Vec::new()));
                 sent_extensions.push(ExtensionType::ExtendedMasterSecret);
             }
-            DfmExtensionTemplate::CompressCertificate(algs) => {
+            DfmExtensionTemplate::CompressCertificate(_) => {
+                // Wire offer strictly matches the validated `offered_cert_compression_algs` (R9).
+                let algs = &plan.offered_cert_compression_algs;
                 let mut body = Vec::with_capacity(1 + algs.len() * 2);
                 ((algs.len() * 2) as u8).encode(&mut body);
                 for alg in algs {
@@ -827,14 +1120,28 @@ pub(crate) fn build_client_hello(
             DfmExtensionTemplate::SupportedVersions(versions) => {
                 let mut body = Vec::with_capacity(1 + versions.len() * 2);
                 ((versions.len() * 2) as u8).encode(&mut body);
+                let mut grease_ver_cursor = 0usize;
+                let mut final_versions: BTreeSet<u16> = BTreeSet::new();
                 for v in versions {
-                    match v {
-                        DfmVersionEntry::Grease => state
-                            .grease
-                            .supported_version
-                            .encode(&mut body),
-                        DfmVersionEntry::Version(ver) => ver.encode(&mut body),
+                    let wire_id = match v {
+                        DfmVersionEntry::Grease => {
+                            let id = state
+                                .grease
+                                .supported_versions
+                                .get(grease_ver_cursor)
+                                .copied()
+                                .ok_or(DfmError::InvalidProfile(
+                                    "GREASE supported_versions cursor overflow",
+                                ))?;
+                            grease_ver_cursor += 1;
+                            id
+                        }
+                        DfmVersionEntry::Version(ver) => u16::from(*ver),
+                    };
+                    if !final_versions.insert(wire_id) {
+                        return Err(DfmError::InvalidProfile("duplicate protocol version").into());
                     }
+                    wire_id.encode(&mut body);
                 }
                 encoded_exts.push((u16::from(ExtensionType::SupportedVersions), body));
                 sent_extensions.push(ExtensionType::SupportedVersions);
@@ -843,8 +1150,8 @@ pub(crate) fn build_client_hello(
                 if let Some(cookie) = retry_cookie {
                     let mut body = Vec::new();
                     cookie.encode(&mut body);
+                    // RFC 8446 §4.2: cookie is CH2/HRR-only, never valid in SH or EE (R7).
                     encoded_exts.push((u16::from(ExtensionType::Cookie), body));
-                    sent_extensions.push(ExtensionType::Cookie);
                     emitted_cookie = true;
                 }
             }
@@ -859,26 +1166,64 @@ pub(crate) fn build_client_hello(
             }
             DfmExtensionTemplate::KeyShare(ks_template) => {
                 let mut share_entries: Vec<KeyShareEntry> = Vec::new();
+                let mut final_ks_groups: BTreeSet<u16> = BTreeSet::new();
                 if hrr_changed_group {
                     // RFC 8446 §4.2.8 & Contract #5: on HRR group change, emit ONLY the single
                     // newly requested active key share.
                     for akx in active_key_shares {
+                        let wire_id = u16::from(akx.group());
+                        if !final_ks_groups.insert(wire_id) {
+                            return Err(
+                                DfmError::InvalidProfile("duplicate key_share group").into()
+                            );
+                        }
                         share_entries.push(KeyShareEntry::new(akx.group(), akx.pub_key()));
                     }
                 } else {
                     // CH1 or pure-cookie HRR: emit all key shares (including GREASE) in exact template order.
+                    let mut ks_grease_cursor = 0usize;
                     for entry in ks_template {
                         match entry {
                             DfmKeyShareEntry::Grease => {
+                                let sg_slot = plan
+                                    .key_share_grease_slots
+                                    .get(ks_grease_cursor)
+                                    .copied()
+                                    .ok_or(DfmError::InvalidProfile(
+                                        "GREASE key_share cursor overflow",
+                                    ))?;
+                                ks_grease_cursor += 1;
+                                let wire_id = state
+                                    .grease
+                                    .supported_groups
+                                    .get(sg_slot)
+                                    .copied()
+                                    .ok_or(DfmError::InvalidProfile(
+                                        "GREASE key_share group slot overflow",
+                                    ))?;
+                                if !final_ks_groups.insert(wire_id) {
+                                    return Err(DfmError::InvalidProfile(
+                                        "duplicate key_share group",
+                                    )
+                                    .into());
+                                }
                                 share_entries.push(KeyShareEntry::new(
-                                    NamedGroup::from(state.grease.supported_group),
+                                    NamedGroup::from(wire_id),
                                     &[0x00][..],
                                 ));
                             }
                             DfmKeyShareEntry::Group(group) => {
+                                let raw_id = u16::from(*group);
+                                let canonical_group = NamedGroup::from(raw_id);
+                                if !final_ks_groups.insert(raw_id) {
+                                    return Err(DfmError::InvalidProfile(
+                                        "duplicate key_share group",
+                                    )
+                                    .into());
+                                }
                                 let akx = active_key_shares
                                     .iter()
-                                    .find(|k| k.group() == *group)
+                                    .find(|k| k.group() == canonical_group)
                                     .ok_or(DfmError::InvalidProfile(
                                         "missing active key share for template group",
                                     ))?;
@@ -888,11 +1233,17 @@ pub(crate) fn build_client_hello(
                     }
                 }
 
-                let mut body = Vec::new();
-                share_entries.encode(&mut body);
-                if body.len() > usize::from(u16::MAX) {
-                    return Err(DfmError::ClientHelloTooLarge.into());
+                let mut ks_list_len = 0usize;
+                for entry in &share_entries {
+                    ks_list_len = ks_list_len
+                        .checked_add(4 + entry.payload.0.len())
+                        .ok_or(DfmError::ClientHelloTooLarge)?;
+                    if ks_list_len > usize::from(u16::MAX) - 2 {
+                        return Err(DfmError::ClientHelloTooLarge.into());
+                    }
                 }
+                let mut body = Vec::with_capacity(2 + ks_list_len);
+                share_entries.encode(&mut body);
                 encoded_exts.push((u16::from(ExtensionType::KeyShare), body));
                 sent_extensions.push(ExtensionType::KeyShare);
             }
@@ -941,8 +1292,8 @@ pub(crate) fn build_client_hello(
             let mut body = Vec::new();
             cookie.encode(&mut body);
             let insert_at = padding_slot_index.unwrap_or(encoded_exts.len());
+            // RFC 8446 §4.2: cookie is CH2/HRR-only, never valid in SH or EE (R7).
             encoded_exts.insert(insert_at, (u16::from(ExtensionType::Cookie), body));
-            sent_extensions.push(ExtensionType::Cookie);
             if let Some(pad_idx) = &mut padding_slot_index {
                 *pad_idx += 1;
             }

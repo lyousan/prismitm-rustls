@@ -752,6 +752,11 @@ mod connection {
             name: ServerName<'static>,
             alpn_protocols: Vec<Vec<u8>>,
         ) -> Result<Self, Error> {
+            // PRISMITM-DFM: Validate ALPN item lengths and total budget before ProtocolName conversion (R8).
+            #[cfg(feature = "dfm")]
+            if config.dfm_profile.is_some() {
+                crate::dfm::engine::validate_alpn_protocols(&alpn_protocols)?;
+            }
             Ok(Self {
                 inner: ConnectionCommon::from(ConnectionCore::for_client(
                     config,
@@ -919,11 +924,9 @@ impl UnbufferedClientConnection {
     /// Make a new ClientConnection. `config` controls how we behave in the TLS protocol, `name` is
     /// the name of the server we want to talk to.
     pub fn new(config: Arc<ClientConfig>, name: ServerName<'static>) -> Result<Self, Error> {
-        Self::new_with_extensions(
-            config.clone(),
-            name,
-            ClientExtensionsInput::from_alpn(config.alpn_protocols.clone()),
-        )
+        // PRISMITM-DFM: Route through new_with_alpn so DFM ALPN length validation runs before ProtocolName conversion (R8).
+        let alpn_protocols = config.alpn_protocols.clone();
+        Self::new_with_alpn(config, name, alpn_protocols)
     }
 
     /// Make a new UnbufferedClientConnection with custom ALPN protocols.
@@ -932,6 +935,11 @@ impl UnbufferedClientConnection {
         name: ServerName<'static>,
         alpn_protocols: Vec<Vec<u8>>,
     ) -> Result<Self, Error> {
+        // PRISMITM-DFM: Validate ALPN item lengths and total budget before ProtocolName conversion (R8).
+        #[cfg(feature = "dfm")]
+        if config.dfm_profile.is_some() {
+            crate::dfm::engine::validate_alpn_protocols(&alpn_protocols)?;
+        }
         Self::new_with_extensions(
             config,
             name,

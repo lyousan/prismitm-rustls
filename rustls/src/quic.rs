@@ -195,6 +195,12 @@ mod connection {
                 ));
             }
 
+            // PRISMITM-DFM: Validate ALPN item lengths and total budget before ProtocolName conversion (R8).
+            #[cfg(feature = "dfm")]
+            if config.dfm_profile.is_some() {
+                crate::dfm::engine::validate_alpn_protocols(&alpn_protocols)?;
+            }
+
             let exts = ClientExtensionsInput {
                 transport_parameters: Some(match quic_version {
                     Version::V1Draft => TransportParameters::QuicDraft(Payload::new(params)),
