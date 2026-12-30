@@ -129,12 +129,28 @@ jobs:
         with:
           persist-credentials: false
 
-      # PRISMITM-DFM: `rustls` keeps `rust-version = "1.71"` (1.71 excluding `zlib,dfm`,
-      # 1.75 excluding `dfm`, verified for standalone consumers with `zeroize 1.8.x` and
-      # `tokio <= 1.53.x`). Inside this workspace, `Cargo.lock` necessarily pins
-      # `zeroize 1.9.2` (edition 2024 / Rust 1.85) via optional `tls_codec ^0.5.0` on
-      # `libcrux-ml-kem 0.0.13` and example `hpke-rs 0.7.0`, and `dfm` (`libcrux-ml-kem 0.0.13`)
-      # requires Rust 1.88. Verify locked workspace MSRV at 1.88 for `--all-features` and `dfm`.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.71"
+
+      # PRISMITM-DFM: Verify locked Rust 1.71 compatibility for all `rustls` features
+      # except `zlib` and `dfm` (including `tokio`) via the standalone downstream crate
+      # `admin/msrv-check` (independent v3 `Cargo.lock` with `zeroize 1.8.2` and `tokio 1.53.1`,
+      # isolated from the root workspace `Cargo.lock` where example `provider-example ->
+      # hpke-rs 0.7.0 -> hpke-rs-libcrux -> libcrux-ecdh 0.0.8 -> tls_codec 0.5.0` pins
+      # `zeroize 1.9.2` / edition 2024).
+      - run: cargo check --manifest-path admin/msrv-check/Cargo.toml --locked --no-default-features --features msrv-1-71
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.75"
+
+      # PRISMITM-DFM: Verify locked Rust 1.75 compatibility for all `rustls` features
+      # except `dfm` (including `zlib` and `tokio`) via `admin/msrv-check`.
+      - run: cargo check --manifest-path admin/msrv-check/Cargo.toml --locked --no-default-features --features msrv-1-75
+
+      # PRISMITM-DFM: `dfm` (`libcrux-ml-kem 0.0.13`) requires Rust 1.88. Verify locked
+      # root workspace MSRV at 1.88 for `dfm`, `dfm,tokio`, and `--all-features`.
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.88"
