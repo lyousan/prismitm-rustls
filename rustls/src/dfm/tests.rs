@@ -6090,4 +6090,1645 @@ mod l1_tests {
             );
         }
     }
+
+    // ------------------------------------------------------------------------
+    // Wave 1 · Ticket #15 (Stage A): Chrome L2 server-interaction extensions
+    // (RFC 8879 zlib+brotli 100 KiB bounded cert compression, ALPS 17513/17613,
+    // and ECH GREASE 65037 wire alignment)
+    // ------------------------------------------------------------------------
+
+    fn adler32(data: &[u8]) -> u32 {
+        const MOD_ADLER: u32 = 65521;
+        let mut a = 1u32;
+        let mut b = 0u32;
+        for &byte in data {
+            a = (a + u32::from(byte)) % MOD_ADLER;
+            b = (b + a) % MOD_ADLER;
+        }
+        (b << 16) | a
+    }
+
+    /// Minimal strictly RFC 1950/1951 stored-block zlib encoder for offline tests
+    /// when the optional `zlib` feature is disabled.
+    fn rfc1950_zlib_encode_stored(input: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(input.len() + (input.len() / 65535 + 1) * 5 + 6);
+        out.extend_from_slice(&[0x78, 0x01]);
+        if input.is_empty() {
+            out.extend_from_slice(&[0x01, 0x00, 0x00, 0xff, 0xff]);
+        } else {
+            let chunks: Vec<&[u8]> = input.chunks(65535).collect();
+            for (idx, chunk) in chunks.iter().enumerate() {
+                let is_final = if idx + 1 == chunks.len() { 1u8 } else { 0u8 };
+                let len = chunk.len() as u16;
+                let nlen = !len;
+                out.push(is_final);
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(&nlen.to_le_bytes());
+                out.extend_from_slice(chunk);
+            }
+        }
+        out.extend_from_slice(&adler32(input).to_be_bytes());
+        out
+    }
+
+    /// Minimal strictly RFC 1950/1951 stored-block zlib decoder.
+    fn rfc1950_zlib_decode_stored(
+        input: &[u8],
+        output: &mut [u8],
+    ) -> Result<(), crate::compress::DecompressionFailed> {
+        if input.len() < 6 || input[0] != 0x78 || input[1] != 0x01 {
+            return Err(crate::compress::DecompressionFailed);
+        }
+        let mut pos = 2usize;
+        let mut out_pos = 0usize;
+        let end_of_deflate = input.len() - 4;
+        loop {
+            if pos + 5 > end_of_deflate {
+                return Err(crate::compress::DecompressionFailed);
+            }
+            let header = input[pos];
+            let is_final = header & 1;
+            let btype = (header >> 1) & 0x03;
+            if btype != 0 || (header >> 3) != 0 {
+                return Err(crate::compress::DecompressionFailed);
+            }
+            let len = u16::from_le_bytes([input[pos + 1], input[pos + 2]]);
+            let nlen = u16::from_le_bytes([input[pos + 3], input[pos + 4]]);
+            if len != !nlen {
+                return Err(crate::compress::DecompressionFailed);
+            }
+            pos += 5;
+            let end = pos + usize::from(len);
+            if end > end_of_deflate || out_pos + usize::from(len) > output.len() {
+                return Err(crate::compress::DecompressionFailed);
+            }
+            output[out_pos..out_pos + usize::from(len)].copy_from_slice(&input[pos..end]);
+            pos = end;
+            out_pos += usize::from(len);
+            if is_final == 1 {
+                break;
+            }
+        }
+        if pos != end_of_deflate || out_pos != output.len() {
+            return Err(crate::compress::DecompressionFailed);
+        }
+        let expected_adler = u32::from_be_bytes([
+            input[end_of_deflate],
+            input[end_of_deflate + 1],
+            input[end_of_deflate + 2],
+            input[end_of_deflate + 3],
+        ]);
+        if adler32(output) != expected_adler {
+            return Err(crate::compress::DecompressionFailed);
+        }
+        Ok(())
+    }
+
+    /// Compact deterministic LZ back-reference codec used ONLY when optional
+    /// `brotli`/`zlib` crate features are disabled so 64 KiB–100 KiB chains of
+    /// repeated certs still compress far below the 64 KiB wire deframer cap.
+    #[cfg(not(all(feature = "brotli", feature = "zlib")))]
+    fn compact_test_lz_encode(input: &[u8]) -> Vec<u8> {
+        let mut dict: alloc::collections::BTreeMap<[u8; 8], usize> =
+            alloc::collections::BTreeMap::new();
+        let mut out = Vec::new();
+        let mut lit_start = 0usize;
+        let mut i = 0usize;
+
+        let flush_lits = |out: &mut Vec<u8>, slice: &[u8]| {
+            for chunk in slice.chunks(usize::from(u16::MAX)) {
+                out.push(0xfe);
+                (chunk.len() as u16).encode(out);
+                out.extend_from_slice(chunk);
+            }
+        };
+
+        while i + 8 <= input.len() {
+            let key: [u8; 8] = input[i..i + 8].try_into().unwrap();
+            if let Some(&prev) = dict.get(&key) {
+                let mut mlen = 8usize;
+                while i + mlen < input.len()
+                    && mlen < usize::from(u16::MAX)
+                    && input[prev + mlen] == input[i + mlen]
+                {
+                    mlen += 1;
+                }
+                if mlen >= 12 {
+                    if i > lit_start {
+                        flush_lits(&mut out, &input[lit_start..i]);
+                    }
+                    out.push(0xff);
+                    (prev as u32).encode(&mut out);
+                    (mlen as u16).encode(&mut out);
+                    i += mlen;
+                    lit_start = i;
+                    continue;
+                }
+            } else {
+                dict.insert(key, i);
+            }
+            i += 1;
+        }
+        if lit_start < input.len() {
+            flush_lits(&mut out, &input[lit_start..]);
+        }
+        out
+    }
+
+    #[cfg(not(all(feature = "brotli", feature = "zlib")))]
+    fn compact_test_lz_decode(
+        input: &[u8],
+        output: &mut [u8],
+    ) -> Result<(), crate::compress::DecompressionFailed> {
+        let mut i = 0usize;
+        let mut out_pos = 0usize;
+        while i < input.len() {
+            match input[i] {
+                0xfe => {
+                    if i + 3 > input.len() {
+                        return Err(crate::compress::DecompressionFailed);
+                    }
+                    let len = usize::from(u16::from_be_bytes([input[i + 1], input[i + 2]]));
+                    i += 3;
+                    if i + len > input.len() || out_pos + len > output.len() {
+                        return Err(crate::compress::DecompressionFailed);
+                    }
+                    output[out_pos..out_pos + len].copy_from_slice(&input[i..i + len]);
+                    i += len;
+                    out_pos += len;
+                }
+                0xff => {
+                    if i + 7 > input.len() {
+                        return Err(crate::compress::DecompressionFailed);
+                    }
+                    let off = u32::from_be_bytes([
+                        input[i + 1],
+                        input[i + 2],
+                        input[i + 3],
+                        input[i + 4],
+                    ]) as usize;
+                    let len = usize::from(u16::from_be_bytes([input[i + 5], input[i + 6]]));
+                    i += 7;
+                    if off >= out_pos || out_pos + len > output.len() {
+                        return Err(crate::compress::DecompressionFailed);
+                    }
+                    for k in 0..len {
+                        output[out_pos + k] = output[off + k];
+                    }
+                    out_pos += len;
+                }
+                _ => return Err(crate::compress::DecompressionFailed),
+            }
+        }
+        if out_pos != output.len() {
+            return Err(crate::compress::DecompressionFailed);
+        }
+        Ok(())
+    }
+
+    /// Builds a valid WebPKI-verifiable ECDSA P-256 certificate chain + OCSP
+    /// padding whose encoded TLS 1.3 `CertificatePayloadTls13` has exact length
+    /// `target_len` (must be >= base chain length + 16).
+    fn build_exact_len_cert_chain_and_ocsp(
+        target_len: usize,
+    ) -> (
+        Vec<CertificateDer<'static>>,
+        PrivateKeyDer<'static>,
+        Vec<u8>,
+    ) {
+        let (mut certs, key) = ecdsa_p256_server_cert_and_key();
+        let inter = certs[1].clone();
+        loop {
+            let next_len = crate::msgs::handshake::CertificatePayloadTls13::new(
+                certs
+                    .iter()
+                    .chain(core::iter::once(&inter)),
+                Some(&[]),
+            )
+            .get_encoding()
+            .len();
+            if next_len + 16 <= target_len {
+                certs.push(inter.clone());
+            } else {
+                break;
+            }
+        }
+        let base_with_empty_ocsp =
+            crate::msgs::handshake::CertificatePayloadTls13::new(certs.iter(), Some(&[]))
+                .get_encoding()
+                .len();
+        assert!(
+            target_len >= base_with_empty_ocsp,
+            "target_len {target_len} smaller than base {base_with_empty_ocsp}"
+        );
+        let ocsp = vec![0x5a; target_len - base_with_empty_ocsp];
+        let actual_len =
+            crate::msgs::handshake::CertificatePayloadTls13::new(certs.iter(), Some(&ocsp))
+                .get_encoding()
+                .len();
+        assert_eq!(actual_len, target_len);
+        (certs, key, ocsp)
+    }
+
+    /// Encodes a single TLS 1.3 handshake message (`typ || u24 len || body`).
+    fn wrap_hs_msg(typ: u8, body: &[u8]) -> Vec<u8> {
+        let len = body.len();
+        let mut out = Vec::with_capacity(4 + len);
+        out.push(typ);
+        out.push(((len >> 16) & 0xff) as u8);
+        out.push(((len >> 8) & 0xff) as u8);
+        out.push((len & 0xff) as u8);
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// Encodes an `EncryptedExtensions` handshake message from raw `(ext_id, body)` pairs
+    /// (preserving order and permitting duplicates for negative testing).
+    fn encode_raw_ee_hs(exts: &[(u16, &[u8])]) -> Vec<u8> {
+        let mut exts_bytes = Vec::new();
+        for &(id, body) in exts {
+            id.encode(&mut exts_bytes);
+            (body.len() as u16).encode(&mut exts_bytes);
+            exts_bytes.extend_from_slice(body);
+        }
+        let mut payload = Vec::with_capacity(2 + exts_bytes.len());
+        (exts_bytes.len() as u16).encode(&mut payload);
+        payload.extend_from_slice(&exts_bytes);
+        wrap_hs_msg(0x08, &payload)
+    }
+
+    /// Encodes a TLS 1.3 ALPN extension body (`u16 list_len || u8 len || proto`).
+    fn encode_selected_alpn_ext_body(proto: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(3 + proto.len());
+        ((1 + proto.len()) as u16).encode(&mut out);
+        (proto.len() as u8).encode(&mut out);
+        out.extend_from_slice(proto);
+        out
+    }
+
+    enum SyntheticCertFlight {
+        Plain,
+        Compressed {
+            alg: CertificateCompressionAlgorithm,
+            uncompressed_len: u32,
+            compressed: Vec<u8>,
+            /// If true, sign CertificateVerify over uncompressed Certificate transcript
+            /// instead of CompressedCertificate transcript (must fail verification).
+            sign_uncompressed_transcript: bool,
+            /// If true, flip one bit in the CertificateVerify signature.
+            tamper_cv_sig: bool,
+        },
+    }
+
+    /// Drives a full synthetic TLS 1.3 server flight (`SH -> EE -> Cert/CompressedCert -> CV -> Finished`)
+    /// against `client`, using the real ECDSA P-256 server cert & key and `CaptureKeyLog`.
+    fn drive_synthetic_tls13_flight_to_finished(
+        client: &mut ClientConnection,
+        key_log: &CaptureKeyLog,
+        ee_exts: &[(u16, &[u8])],
+        cert_flight: SyntheticCertFlight,
+    ) -> Result<(), Error> {
+        let mut ch_wire = Vec::new();
+        client.write_tls(&mut ch_wire).unwrap();
+        let ch = parse_raw_client_hello(&ch_wire);
+        // Extract raw ClientHello handshake message bytes across TLS records.
+        let mut ch_hs = Vec::new();
+        {
+            let mut pos = 0usize;
+            while pos < ch_wire.len() {
+                assert_eq!(ch_wire[pos], 0x16);
+                let rec_len = u16::from_be_bytes([ch_wire[pos + 3], ch_wire[pos + 4]]) as usize;
+                ch_hs.extend_from_slice(&ch_wire[pos + 5..pos + 5 + rec_len]);
+                pos += 5 + rec_len;
+            }
+        }
+
+        let sh = Message {
+            version: ProtocolVersion::TLSv1_2,
+            payload: MessagePayload::handshake(HandshakeMessagePayload(
+                HandshakePayload::ServerHello(ServerHelloPayload {
+                    random: Random([0x31; 32]),
+                    compression_method: Compression::Null,
+                    cipher_suite: CipherSuite::TLS13_AES_128_GCM_SHA256,
+                    legacy_version: ProtocolVersion::TLSv1_2,
+                    session_id: SessionId::read_bytes(&{
+                        let mut v = vec![ch.session_id.len() as u8];
+                        v.extend_from_slice(&ch.session_id);
+                        v
+                    })
+                    .unwrap(),
+                    extensions: Box::new(ServerExtensions {
+                        selected_version: Some(ProtocolVersion::TLSv1_3),
+                        key_share: Some(KeyShareEntry::new(NamedGroup::X25519, &[0x55; 32][..])),
+                        ..ServerExtensions::default()
+                    }),
+                }),
+            )),
+        };
+        let sh_wire = sh.into_wire_bytes();
+        let sh_rec_len = u16::from_be_bytes([sh_wire[3], sh_wire[4]]) as usize;
+        let sh_hs = sh_wire[5..5 + sh_rec_len].to_vec();
+
+        client
+            .read_tls(&mut sh_wire.as_slice())
+            .unwrap();
+        client.process_new_packets()?;
+
+        let secret = key_log
+            .server_hs_secret
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("server handshake traffic secret must be logged");
+        let suite = crate::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256
+            .tls13()
+            .unwrap();
+        let okm = crate::crypto::tls13::OkmBlock::new(&secret);
+        let expander = suite
+            .hkdf_provider
+            .expander_for_okm(&okm);
+        let mut encrypter = suite.aead_alg.encrypter(
+            derive_traffic_key(expander.as_ref(), suite.aead_alg),
+            derive_traffic_iv(expander.as_ref()),
+        );
+        let mut seq = 0u64;
+        let mut send_hs = |client: &mut ClientConnection, hs_bytes: Vec<u8>| -> Result<(), Error> {
+            for chunk in hs_bytes.chunks(16000) {
+                let plain = PlainMessage {
+                    typ: crate::ContentType::Handshake,
+                    version: ProtocolVersion::TLSv1_2,
+                    payload: Payload::new(chunk.to_vec()),
+                };
+                let enc = encrypter
+                    .encrypt(plain.borrow_outbound(), seq)
+                    .expect("encrypt synthetic HS");
+                seq += 1;
+                client
+                    .read_tls(&mut enc.encode().as_slice())
+                    .unwrap();
+                client.process_new_packets()?;
+            }
+            Ok(())
+        };
+
+        let mut transcript = Vec::new();
+        transcript.extend_from_slice(&ch_hs);
+        transcript.extend_from_slice(&sh_hs);
+
+        let ee_hs = encode_raw_ee_hs(ee_exts);
+        transcript.extend_from_slice(&ee_hs);
+        send_hs(client, ee_hs)?;
+
+        let (certs, key_der) = ecdsa_p256_server_cert_and_key();
+        let plain_cert_payload =
+            crate::msgs::handshake::CertificatePayloadTls13::new(certs.iter(), None).get_encoding();
+        let plain_cert_hs = wrap_hs_msg(0x0b, &plain_cert_payload);
+
+        let (cert_hs_on_wire, transcript_for_cv, tamper_cv_sig) = match cert_flight {
+            SyntheticCertFlight::Plain => {
+                transcript.extend_from_slice(&plain_cert_hs);
+                (plain_cert_hs, transcript.clone(), false)
+            }
+            SyntheticCertFlight::Compressed {
+                alg,
+                uncompressed_len,
+                compressed,
+                sign_uncompressed_transcript,
+                tamper_cv_sig,
+            } => {
+                let mut body = Vec::new();
+                alg.encode(&mut body);
+                crate::msgs::codec::u24(uncompressed_len).encode(&mut body);
+                crate::msgs::codec::u24(compressed.len() as u32).encode(&mut body);
+                body.extend_from_slice(&compressed);
+                let comp_hs = wrap_hs_msg(0x19, &body);
+                let mut alt_transcript = transcript.clone();
+                alt_transcript.extend_from_slice(&plain_cert_hs);
+                transcript.extend_from_slice(&comp_hs);
+                let cv_t = if sign_uncompressed_transcript {
+                    alt_transcript
+                } else {
+                    transcript.clone()
+                };
+                (comp_hs, cv_t, tamper_cv_sig)
+            }
+        };
+        send_hs(client, cert_hs_on_wire)?;
+
+        // Sign CertificateVerify with real ECDSA P-256 key.
+        let signing_key = default_provider()
+            .key_provider
+            .load_private_key(key_der)
+            .unwrap();
+        let signer = signing_key
+            .choose_scheme(&[SignatureScheme::ECDSA_NISTP256_SHA256])
+            .unwrap();
+        let cv_hash = suite
+            .common
+            .hash_provider
+            .hash(&transcript_for_cv);
+        let verify_msg = crate::tls13::construct_server_verify_message(&cv_hash);
+        let mut sig = signer
+            .sign(verify_msg.as_ref())
+            .unwrap();
+        if tamper_cv_sig {
+            *sig.last_mut().unwrap() ^= 0x01;
+        }
+        let mut cv_body = Vec::new();
+        SignatureScheme::ECDSA_NISTP256_SHA256.encode(&mut cv_body);
+        (sig.len() as u16).encode(&mut cv_body);
+        cv_body.extend_from_slice(&sig);
+        let cv_hs = wrap_hs_msg(0x0f, &cv_body);
+        transcript.extend_from_slice(&cv_hs);
+        send_hs(client, cv_hs)?;
+
+        // Compute server Finished verify_data = HMAC(finished_key, Hash(transcript)).
+        let fin_hash = suite
+            .common
+            .hash_provider
+            .hash(&transcript);
+        let finished_key = crate::tls13::key_schedule::hkdf_expand_label_block(
+            expander.as_ref(),
+            b"finished",
+            &[],
+        );
+        let verify_data = suite
+            .hkdf_provider
+            .hmac_sign(&finished_key, fin_hash.as_ref());
+        let fin_hs = wrap_hs_msg(0x14, verify_data.as_ref());
+        send_hs(client, fin_hs)?;
+
+        assert!(
+            !client.is_handshaking(),
+            "TLS 1.3 client must reach Finished after valid synthetic server flight"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn l2_cert_compression_zlib_and_brotli_dual_order_and_bounded_100kib() {
+        // 1. Cross-check RFC 1950 stored zlib helper (and interop with zlib-rs when enabled).
+        let probe = b"prismitm-rfc1950-zlib-certificate-compression-probe";
+        let z_enc = rfc1950_zlib_encode_stored(probe);
+        let mut z_dec = vec![0u8; probe.len()];
+        rfc1950_zlib_decode_stored(&z_enc, &mut z_dec).unwrap();
+        assert_eq!(z_dec.as_slice(), probe);
+        #[cfg(feature = "zlib")]
+        {
+            let mut real_dec = vec![0u8; probe.len()];
+            crate::compress::ZLIB_DECOMPRESSOR
+                .decompress(&z_enc, &mut real_dec)
+                .unwrap();
+            assert_eq!(real_dec.as_slice(), probe);
+        }
+
+        // Observing Brotli & Zlib compressors/decompressors that use real crates when
+        // features are enabled and compact/standard offline codecs otherwise.
+        #[derive(Debug)]
+        struct L2Comp {
+            alg: CertificateCompressionAlgorithm,
+            calls: AtomicUsize,
+            #[allow(dead_code)]
+            compact_fallback: bool,
+        }
+        impl crate::compress::CertCompressor for L2Comp {
+            fn compress(
+                &self,
+                input: Vec<u8>,
+                level: crate::compress::CompressionLevel,
+            ) -> Result<Vec<u8>, crate::compress::CompressionFailed> {
+                let out = match self.alg {
+                    CertificateCompressionAlgorithm::Brotli => {
+                        #[cfg(feature = "brotli")]
+                        {
+                            crate::compress::BROTLI_COMPRESSOR.compress(input, level)?
+                        }
+                        #[cfg(not(feature = "brotli"))]
+                        {
+                            let _ = level;
+                            if self.compact_fallback {
+                                compact_test_lz_encode(&input)
+                            } else {
+                                rfc7932_brotli_encode_uncompressed(&input)
+                            }
+                        }
+                    }
+                    CertificateCompressionAlgorithm::Zlib => {
+                        #[cfg(feature = "zlib")]
+                        {
+                            crate::compress::ZLIB_COMPRESSOR.compress(input, level)?
+                        }
+                        #[cfg(not(feature = "zlib"))]
+                        {
+                            let _ = level;
+                            if self.compact_fallback {
+                                compact_test_lz_encode(&input)
+                            } else {
+                                rfc1950_zlib_encode_stored(&input)
+                            }
+                        }
+                    }
+                    _ => return Err(crate::compress::CompressionFailed),
+                };
+                self.calls
+                    .fetch_add(1, Ordering::SeqCst);
+                Ok(out)
+            }
+            fn algorithm(&self) -> CertificateCompressionAlgorithm {
+                self.alg
+            }
+        }
+
+        #[derive(Debug)]
+        struct L2Decomp {
+            alg: CertificateCompressionAlgorithm,
+            calls: AtomicUsize,
+            last_out_len: AtomicUsize,
+            #[allow(dead_code)]
+            compact_fallback: bool,
+        }
+        impl crate::compress::CertDecompressor for L2Decomp {
+            fn decompress(
+                &self,
+                input: &[u8],
+                output: &mut [u8],
+            ) -> Result<(), crate::compress::DecompressionFailed> {
+                match self.alg {
+                    CertificateCompressionAlgorithm::Brotli => {
+                        #[cfg(feature = "brotli")]
+                        crate::compress::BROTLI_DECOMPRESSOR.decompress(input, output)?;
+                        #[cfg(not(feature = "brotli"))]
+                        if self.compact_fallback {
+                            compact_test_lz_decode(input, output)?;
+                        } else {
+                            rfc7932_brotli_decode_uncompressed(input, output)?;
+                        }
+                    }
+                    CertificateCompressionAlgorithm::Zlib => {
+                        #[cfg(feature = "zlib")]
+                        crate::compress::ZLIB_DECOMPRESSOR.decompress(input, output)?;
+                        #[cfg(not(feature = "zlib"))]
+                        if self.compact_fallback {
+                            compact_test_lz_decode(input, output)?;
+                        } else {
+                            rfc1950_zlib_decode_stored(input, output)?;
+                        }
+                    }
+                    _ => return Err(crate::compress::DecompressionFailed),
+                }
+                self.last_out_len
+                    .store(output.len(), Ordering::SeqCst);
+                self.calls
+                    .fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn algorithm(&self) -> CertificateCompressionAlgorithm {
+                self.alg
+            }
+        }
+
+        static BROTLI_COMP: L2Comp = L2Comp {
+            alg: CertificateCompressionAlgorithm::Brotli,
+            calls: AtomicUsize::new(0),
+            compact_fallback: false,
+        };
+        static ZLIB_COMP: L2Comp = L2Comp {
+            alg: CertificateCompressionAlgorithm::Zlib,
+            calls: AtomicUsize::new(0),
+            compact_fallback: false,
+        };
+        static BROTLI_DECOMP: L2Decomp = L2Decomp {
+            alg: CertificateCompressionAlgorithm::Brotli,
+            calls: AtomicUsize::new(0),
+            last_out_len: AtomicUsize::new(0),
+            compact_fallback: false,
+        };
+        static ZLIB_DECOMP: L2Decomp = L2Decomp {
+            alg: CertificateCompressionAlgorithm::Zlib,
+            calls: AtomicUsize::new(0),
+            last_out_len: AtomicUsize::new(0),
+            compact_fallback: false,
+        };
+
+        // 2. Dual-order wire verification ([Brotli, Zlib] vs [Zlib, Brotli]) and E2E
+        //    handshake to Finished + app data for both Zlib and Brotli.
+        let dual_cases: &[(
+            &[CertificateCompressionAlgorithm],
+            &[u8],
+            &L2Comp,
+            &L2Decomp,
+        )] = &[
+            (
+                &[
+                    CertificateCompressionAlgorithm::Brotli,
+                    CertificateCompressionAlgorithm::Zlib,
+                ],
+                &[0x04, 0x00, 0x02, 0x00, 0x01],
+                &BROTLI_COMP,
+                &BROTLI_DECOMP,
+            ),
+            (
+                &[
+                    CertificateCompressionAlgorithm::Zlib,
+                    CertificateCompressionAlgorithm::Brotli,
+                ],
+                &[0x04, 0x00, 0x01, 0x00, 0x02],
+                &ZLIB_COMP,
+                &ZLIB_DECOMP,
+            ),
+        ];
+
+        for &(offer_order, expected_ext27, srv_comp, cli_decomp) in dual_cases {
+            srv_comp
+                .calls
+                .store(0, Ordering::SeqCst);
+            cli_decomp
+                .calls
+                .store(0, Ordering::SeqCst);
+
+            let mut profile = minimal_tls13_dfm_profile();
+            profile
+                .extensions
+                .push(DfmExtensionTemplate::CompressCertificate(
+                    offer_order.to_vec(),
+                ));
+            let mut cli_cfg = ClientConfig::builder_with_provider(default_provider().into())
+                .with_protocol_versions(&[&version::TLS13])
+                .unwrap()
+                .with_root_certificates(ecdsa_p256_roots())
+                .with_no_client_auth();
+            cli_cfg.cert_decompressors = vec![&BROTLI_DECOMP, &ZLIB_DECOMP];
+            cli_cfg.dfm_profile = Some(Arc::new(profile));
+
+            let (certs, key) = ecdsa_p256_server_cert_and_key();
+            let mut srv_cfg = ServerConfig::builder_with_provider(default_provider().into())
+                .with_protocol_versions(&[&version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .unwrap();
+            srv_cfg.cert_compressors = vec![srv_comp];
+
+            let mut client = ClientConnection::new(
+                Arc::new(cli_cfg),
+                ServerName::try_from("localhost").unwrap(),
+            )
+            .unwrap();
+            let mut server = ServerConnection::new(Arc::new(srv_cfg)).unwrap();
+            let ch_wire = transfer_client_to_server(&mut client, &mut server).unwrap();
+            let parsed = parse_raw_client_hello(&ch_wire);
+            assert_eq!(parsed.ext(27), Some(expected_ext27));
+
+            complete_handshake(&mut client, &mut server).unwrap();
+            assert_bidirectional_app_data(&mut client, &mut server);
+            assert_eq!(srv_comp.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(cli_decomp.calls.load(Ordering::SeqCst), 1);
+        }
+
+        // 3. 64 KiB–100 KiB decompressed certificate chain bounds (C-07):
+        //    - 72 KiB and exact 100 KiB (102_400 B) PASS under DFM (both Brotli & Zlib);
+        //    - 72 KiB (>64 KiB) REJECTED on non-DFM connection (`dfm_profile: None`);
+        //    - 100 KiB + 1 B (102_401 B) REJECTED under DFM BEFORE calling decompressor.
+        static LARGE_BROTLI_COMP: L2Comp = L2Comp {
+            alg: CertificateCompressionAlgorithm::Brotli,
+            calls: AtomicUsize::new(0),
+            compact_fallback: true,
+        };
+        static LARGE_ZLIB_COMP: L2Comp = L2Comp {
+            alg: CertificateCompressionAlgorithm::Zlib,
+            calls: AtomicUsize::new(0),
+            compact_fallback: true,
+        };
+        static LARGE_BROTLI_DECOMP: L2Decomp = L2Decomp {
+            alg: CertificateCompressionAlgorithm::Brotli,
+            calls: AtomicUsize::new(0),
+            last_out_len: AtomicUsize::new(0),
+            compact_fallback: true,
+        };
+        static LARGE_ZLIB_DECOMP: L2Decomp = L2Decomp {
+            alg: CertificateCompressionAlgorithm::Zlib,
+            calls: AtomicUsize::new(0),
+            last_out_len: AtomicUsize::new(0),
+            compact_fallback: true,
+        };
+
+        for &(target_len, alg, comp, decomp) in &[
+            (
+                72 * 1024usize,
+                CertificateCompressionAlgorithm::Brotli,
+                &LARGE_BROTLI_COMP,
+                &LARGE_BROTLI_DECOMP,
+            ),
+            (
+                100 * 1024usize,
+                CertificateCompressionAlgorithm::Brotli,
+                &LARGE_BROTLI_COMP,
+                &LARGE_BROTLI_DECOMP,
+            ),
+            (
+                100 * 1024usize,
+                CertificateCompressionAlgorithm::Zlib,
+                &LARGE_ZLIB_COMP,
+                &LARGE_ZLIB_DECOMP,
+            ),
+        ] {
+            comp.calls.store(0, Ordering::SeqCst);
+            decomp.calls.store(0, Ordering::SeqCst);
+            decomp
+                .last_out_len
+                .store(0, Ordering::SeqCst);
+
+            let (certs, key, ocsp) = build_exact_len_cert_chain_and_ocsp(target_len);
+            let mut srv_cfg = ServerConfig::builder_with_provider(default_provider().into())
+                .with_protocol_versions(&[&version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert_with_ocsp(certs, key, ocsp)
+                .unwrap();
+            srv_cfg.cert_compressors = vec![comp];
+
+            let mut profile = minimal_tls13_dfm_profile();
+            profile
+                .extensions
+                .push(DfmExtensionTemplate::StatusRequest);
+            profile
+                .extensions
+                .push(DfmExtensionTemplate::CompressCertificate(vec![alg]));
+            let mut cli_cfg = ClientConfig::builder_with_provider(default_provider().into())
+                .with_protocol_versions(&[&version::TLS13])
+                .unwrap()
+                .with_root_certificates(ecdsa_p256_roots())
+                .with_no_client_auth();
+            cli_cfg.cert_decompressors = vec![decomp];
+            cli_cfg.dfm_profile = Some(Arc::new(profile));
+
+            let mut client = ClientConnection::new(
+                Arc::new(cli_cfg),
+                ServerName::try_from("localhost").unwrap(),
+            )
+            .unwrap();
+            let mut server = ServerConnection::new(Arc::new(srv_cfg)).unwrap();
+            complete_handshake(&mut client, &mut server).unwrap();
+            assert_bidirectional_app_data(&mut client, &mut server);
+            assert_eq!(comp.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(decomp.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                decomp
+                    .last_out_len
+                    .load(Ordering::SeqCst),
+                target_len
+            );
+        }
+
+        // Non-DFM connection (`dfm_profile: None`) MUST keep upstream 64 KiB cap.
+        {
+            LARGE_BROTLI_DECOMP
+                .calls
+                .store(0, Ordering::SeqCst);
+            let (certs, key, ocsp) = build_exact_len_cert_chain_and_ocsp(64 * 1024 + 1);
+            let mut srv_cfg = ServerConfig::builder_with_provider(default_provider().into())
+                .with_protocol_versions(&[&version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert_with_ocsp(certs, key, ocsp)
+                .unwrap();
+            srv_cfg.cert_compressors = vec![&LARGE_BROTLI_COMP];
+
+            let mut non_dfm_cfg = ClientConfig::builder_with_provider(default_provider().into())
+                .with_protocol_versions(&[&version::TLS13])
+                .unwrap()
+                .with_root_certificates(ecdsa_p256_roots())
+                .with_no_client_auth();
+            non_dfm_cfg.cert_decompressors = vec![&LARGE_BROTLI_DECOMP];
+            assert!(non_dfm_cfg.dfm_profile.is_none());
+
+            let mut client = ClientConnection::new(
+                Arc::new(non_dfm_cfg),
+                ServerName::try_from("localhost").unwrap(),
+            )
+            .unwrap();
+            let mut server = ServerConnection::new(Arc::new(srv_cfg)).unwrap();
+            assert_eq!(
+                complete_handshake(&mut client, &mut server),
+                Err(Error::InvalidMessage(
+                    crate::InvalidMessage::MessageTooLarge
+                ))
+            );
+            assert_eq!(
+                LARGE_BROTLI_DECOMP
+                    .calls
+                    .load(Ordering::SeqCst),
+                0,
+                "non-DFM must reject >64 KiB before calling decompressor"
+            );
+        }
+
+        // DFM connection MUST fail closed on 100 KiB + 1 B (102_401 B, C-07) before decompression.
+        {
+            LARGE_BROTLI_DECOMP
+                .calls
+                .store(0, Ordering::SeqCst);
+            let (certs, key, ocsp) = build_exact_len_cert_chain_and_ocsp(100 * 1024 + 1);
+            let mut srv_cfg = ServerConfig::builder_with_provider(default_provider().into())
+                .with_protocol_versions(&[&version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert_with_ocsp(certs, key, ocsp)
+                .unwrap();
+            srv_cfg.cert_compressors = vec![&LARGE_BROTLI_COMP];
+
+            let mut profile = minimal_tls13_dfm_profile();
+            profile
+                .extensions
+                .push(DfmExtensionTemplate::StatusRequest);
+            profile
+                .extensions
+                .push(DfmExtensionTemplate::CompressCertificate(vec![
+                    CertificateCompressionAlgorithm::Brotli,
+                ]));
+            let mut cli_cfg = ClientConfig::builder_with_provider(default_provider().into())
+                .with_protocol_versions(&[&version::TLS13])
+                .unwrap()
+                .with_root_certificates(ecdsa_p256_roots())
+                .with_no_client_auth();
+            cli_cfg.cert_decompressors = vec![&LARGE_BROTLI_DECOMP];
+            cli_cfg.dfm_profile = Some(Arc::new(profile));
+
+            let mut client = ClientConnection::new(
+                Arc::new(cli_cfg),
+                ServerName::try_from("localhost").unwrap(),
+            )
+            .unwrap();
+            let mut server = ServerConnection::new(Arc::new(srv_cfg)).unwrap();
+            assert_eq!(
+                complete_handshake(&mut client, &mut server),
+                Err(Error::InvalidMessage(
+                    crate::InvalidMessage::MessageTooLarge
+                ))
+            );
+            assert_eq!(
+                LARGE_BROTLI_DECOMP
+                    .calls
+                    .load(Ordering::SeqCst),
+                0,
+                "DFM must reject >100 KiB before allocating/calling decompressor"
+            );
+        }
+    }
+
+    #[test]
+    fn l2_cert_compression_transcript_proof_and_fail_closed_negatives() {
+        #[derive(Debug)]
+        struct TestZlibDecomp;
+        impl crate::compress::CertDecompressor for TestZlibDecomp {
+            fn decompress(
+                &self,
+                input: &[u8],
+                output: &mut [u8],
+            ) -> Result<(), crate::compress::DecompressionFailed> {
+                #[cfg(feature = "zlib")]
+                return crate::compress::ZLIB_DECOMPRESSOR.decompress(input, output);
+                #[cfg(not(feature = "zlib"))]
+                return rfc1950_zlib_decode_stored(input, output);
+            }
+            fn algorithm(&self) -> CertificateCompressionAlgorithm {
+                CertificateCompressionAlgorithm::Zlib
+            }
+        }
+        #[derive(Debug)]
+        struct TestBrotliDecomp;
+        impl crate::compress::CertDecompressor for TestBrotliDecomp {
+            fn decompress(
+                &self,
+                input: &[u8],
+                output: &mut [u8],
+            ) -> Result<(), crate::compress::DecompressionFailed> {
+                #[cfg(feature = "brotli")]
+                return crate::compress::BROTLI_DECOMPRESSOR.decompress(input, output);
+                #[cfg(not(feature = "brotli"))]
+                return rfc7932_brotli_decode_uncompressed(input, output);
+            }
+            fn algorithm(&self) -> CertificateCompressionAlgorithm {
+                CertificateCompressionAlgorithm::Brotli
+            }
+        }
+        static TEST_ZLIB_DECOMP: TestZlibDecomp = TestZlibDecomp;
+        static TEST_BROTLI_DECOMP: TestBrotliDecomp = TestBrotliDecomp;
+
+        let compress_zlib = |data: &[u8]| -> Vec<u8> {
+            #[cfg(feature = "zlib")]
+            {
+                crate::compress::ZLIB_COMPRESSOR
+                    .compress(
+                        data.to_vec(),
+                        crate::compress::CompressionLevel::Interactive,
+                    )
+                    .unwrap()
+            }
+            #[cfg(not(feature = "zlib"))]
+            {
+                rfc1950_zlib_encode_stored(data)
+            }
+        };
+
+        let (certs, _) = ecdsa_p256_server_cert_and_key();
+        let plain_cert_payload =
+            crate::msgs::handshake::CertificatePayloadTls13::new(certs.iter(), None).get_encoding();
+        let compressed_valid = compress_zlib(&plain_cert_payload);
+
+        let make_client =
+            |offered_algs: Vec<CertificateCompressionAlgorithm>,
+             decompressors: Vec<&'static dyn crate::compress::CertDecompressor>| {
+                let key_log = Arc::new(CaptureKeyLog::default());
+                let mut profile = minimal_tls13_dfm_profile();
+                profile
+                    .extensions
+                    .push(DfmExtensionTemplate::CompressCertificate(offered_algs));
+                let mut cfg = ClientConfig::builder_with_provider(default_provider().into())
+                    .with_protocol_versions(&[&version::TLS13])
+                    .unwrap()
+                    .with_root_certificates(ecdsa_p256_roots())
+                    .with_no_client_auth();
+                cfg.key_log = key_log.clone();
+                cfg.cert_decompressors = decompressors;
+                cfg.dfm_profile = Some(Arc::new(profile));
+                let client = ClientConnection::new(
+                    Arc::new(cfg),
+                    ServerName::try_from("localhost").unwrap(),
+                )
+                .unwrap();
+                (client, key_log)
+            };
+
+        // 1. Positive control: CompressedCertificate transcript hashes the compressed wire message.
+        {
+            let (mut client, key_log) = make_client(
+                vec![CertificateCompressionAlgorithm::Zlib],
+                vec![&TEST_ZLIB_DECOMP],
+            );
+            drive_synthetic_tls13_flight_to_finished(
+                &mut client,
+                &key_log,
+                &[],
+                SyntheticCertFlight::Compressed {
+                    alg: CertificateCompressionAlgorithm::Zlib,
+                    uncompressed_len: plain_cert_payload.len() as u32,
+                    compressed: compressed_valid.clone(),
+                    sign_uncompressed_transcript: false,
+                    tamper_cv_sig: false,
+                },
+            )
+            .expect("compressed transcript flight must succeed through Finished");
+        }
+
+        // 2. Transcript proof: signing CertificateVerify over UNCOMPRESSED Certificate
+        //    transcript MUST fail signature verification.
+        {
+            let (mut client, key_log) = make_client(
+                vec![CertificateCompressionAlgorithm::Zlib],
+                vec![&TEST_ZLIB_DECOMP],
+            );
+            let res = drive_synthetic_tls13_flight_to_finished(
+                &mut client,
+                &key_log,
+                &[],
+                SyntheticCertFlight::Compressed {
+                    alg: CertificateCompressionAlgorithm::Zlib,
+                    uncompressed_len: plain_cert_payload.len() as u32,
+                    compressed: compressed_valid.clone(),
+                    sign_uncompressed_transcript: true,
+                    tamper_cv_sig: false,
+                },
+            );
+            assert!(
+                matches!(
+                    res,
+                    Err(Error::InvalidCertificate(CertificateError::BadSignature))
+                ),
+                "signing over uncompressed transcript must fail with BadSignature, got {res:?}"
+            );
+        }
+
+        // 3. Tampered compressed payload MUST fail decompression fail-closed.
+        {
+            let mut tampered = compressed_valid.clone();
+            *tampered.last_mut().unwrap() ^= 0xff;
+            let (mut client, key_log) = make_client(
+                vec![CertificateCompressionAlgorithm::Zlib],
+                vec![&TEST_ZLIB_DECOMP],
+            );
+            let res = drive_synthetic_tls13_flight_to_finished(
+                &mut client,
+                &key_log,
+                &[],
+                SyntheticCertFlight::Compressed {
+                    alg: CertificateCompressionAlgorithm::Zlib,
+                    uncompressed_len: plain_cert_payload.len() as u32,
+                    compressed: tampered,
+                    sign_uncompressed_transcript: false,
+                    tamper_cv_sig: false,
+                },
+            );
+            assert_eq!(
+                res,
+                Err(Error::PeerMisbehaved(
+                    PeerMisbehaved::InvalidCertCompression
+                ))
+            );
+        }
+
+        // 4. Server returning unoffered compression algorithm (even if configured in client
+        //    cert_decompressors) MUST fail closed.
+        {
+            let (mut client, key_log) = make_client(
+                vec![CertificateCompressionAlgorithm::Brotli],
+                vec![&TEST_BROTLI_DECOMP, &TEST_ZLIB_DECOMP],
+            );
+            let res = drive_synthetic_tls13_flight_to_finished(
+                &mut client,
+                &key_log,
+                &[],
+                SyntheticCertFlight::Compressed {
+                    alg: CertificateCompressionAlgorithm::Zlib,
+                    uncompressed_len: plain_cert_payload.len() as u32,
+                    compressed: compressed_valid.clone(),
+                    sign_uncompressed_transcript: false,
+                    tamper_cv_sig: false,
+                },
+            );
+            assert_eq!(
+                res,
+                Err(Error::PeerMisbehaved(
+                    PeerMisbehaved::SelectedUnofferedCertCompression
+                ))
+            );
+        }
+
+        // 5. Trailing dirty bytes after decompressed CertificatePayloadTls13 MUST fail closed.
+        {
+            let mut dirty_plain = plain_cert_payload.clone();
+            dirty_plain.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+            let dirty_compressed = compress_zlib(&dirty_plain);
+            let (mut client, key_log) = make_client(
+                vec![CertificateCompressionAlgorithm::Zlib],
+                vec![&TEST_ZLIB_DECOMP],
+            );
+            let res = drive_synthetic_tls13_flight_to_finished(
+                &mut client,
+                &key_log,
+                &[],
+                SyntheticCertFlight::Compressed {
+                    alg: CertificateCompressionAlgorithm::Zlib,
+                    uncompressed_len: dirty_plain.len() as u32,
+                    compressed: dirty_compressed,
+                    sign_uncompressed_transcript: false,
+                    tamper_cv_sig: false,
+                },
+            );
+            assert!(
+                matches!(
+                    res,
+                    Err(Error::InvalidMessage(crate::InvalidMessage::TrailingData(
+                        _
+                    )))
+                ),
+                "trailing dirty bytes after decompressed CertificatePayloadTls13 must fail with TrailingData, got {res:?}"
+            );
+        }
+
+        // 6. Tampered CertificateVerify signature on compressed cert MUST fail closed.
+        {
+            let (mut client, key_log) = make_client(
+                vec![CertificateCompressionAlgorithm::Zlib],
+                vec![&TEST_ZLIB_DECOMP],
+            );
+            let res = drive_synthetic_tls13_flight_to_finished(
+                &mut client,
+                &key_log,
+                &[],
+                SyntheticCertFlight::Compressed {
+                    alg: CertificateCompressionAlgorithm::Zlib,
+                    uncompressed_len: plain_cert_payload.len() as u32,
+                    compressed: compressed_valid,
+                    sign_uncompressed_transcript: false,
+                    tamper_cv_sig: true,
+                },
+            );
+            assert!(
+                matches!(
+                    res,
+                    Err(Error::InvalidCertificate(CertificateError::BadSignature))
+                ),
+                "tampered CV signature must fail closed, got {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn l2_alps_17613_and_17513_ee_consumption_and_negatives() {
+        let make_alps_profile = |alps: Option<DfmAlpsSpec>, include_tls12: bool| {
+            let mut p = minimal_tls13_dfm_profile();
+            if include_tls12 {
+                p.cipher_suites
+                    .push(DfmCipherSuiteEntry::Suite(
+                        CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                    ));
+                p.extensions[4] = DfmExtensionTemplate::SupportedVersions(vec![
+                    DfmVersionEntry::Version(ProtocolVersion::TLSv1_3),
+                    DfmVersionEntry::Version(ProtocolVersion::TLSv1_2),
+                ]);
+            }
+            p.extensions
+                .push(DfmExtensionTemplate::Alpn);
+            if let Some(spec) = alps {
+                p.extensions
+                    .push(DfmExtensionTemplate::Alps(spec));
+            }
+            p
+        };
+
+        let run_ee = |profile: DfmProfile,
+                      alpn: Vec<Vec<u8>>,
+                      check_selected_alpn: bool,
+                      ee_exts: &[(u16, &[u8])]|
+         -> Result<(), Error> {
+            let key_log = Arc::new(CaptureKeyLog::default());
+            let mut cfg = ClientConfig::builder_with_provider(default_provider().into())
+                .with_protocol_versions(crate::DEFAULT_VERSIONS)
+                .unwrap()
+                .with_root_certificates(ecdsa_p256_roots())
+                .with_no_client_auth();
+            cfg.key_log = key_log.clone();
+            cfg.alpn_protocols = alpn;
+            cfg.check_selected_alpn = check_selected_alpn;
+            cfg.dfm_profile = Some(Arc::new(profile));
+            let mut client =
+                ClientConnection::new(Arc::new(cfg), ServerName::try_from("localhost").unwrap())
+                    .unwrap();
+            drive_synthetic_tls13_flight_to_finished(
+                &mut client,
+                &key_log,
+                ee_exts,
+                SyntheticCertFlight::Plain,
+            )
+        };
+
+        let alpn_h2 = encode_selected_alpn_ext_body(b"h2");
+        let alpn_h1 = encode_selected_alpn_ext_body(b"http/1.1");
+        // Non-empty HTTP/2 SETTINGS frame payload for ALPS EE testing.
+        let non_empty_alps_payload: &[u8] = &[0x00, 0x03, 0x00, 0x00, 0x00, 0x64];
+
+        // 1. Positive E2E to Finished: both 17613 (new) and 17513 (old), with both
+        //    empty and non-empty EE ALPS payloads when ALPN matches ALPS ∩ ALPN.
+        for &(use_new, codepoint) in &[(true, 17613u16), (false, 17513u16)] {
+            for payload in [&[][..], non_empty_alps_payload] {
+                let profile = make_alps_profile(
+                    Some(DfmAlpsSpec {
+                        use_new_codepoint: use_new,
+                        protocols: vec![b"h2".to_vec()],
+                    }),
+                    false,
+                );
+                run_ee(
+                    profile,
+                    vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+                    true,
+                    &[(16, &alpn_h2), (codepoint, payload)],
+                )
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "ALPS codepoint {codepoint} (payload_len={}) must succeed with matching ALPN h2, got {e:?}",
+                        payload.len()
+                    )
+                });
+            }
+        }
+
+        // 2. Profile offering BOTH 17513 and 17613 MUST be rejected before send.
+        {
+            let mut dual = make_alps_profile(
+                Some(DfmAlpsSpec {
+                    use_new_codepoint: true,
+                    protocols: vec![b"h2".to_vec()],
+                }),
+                false,
+            );
+            dual.extensions
+                .push(DfmExtensionTemplate::Alps(DfmAlpsSpec {
+                    use_new_codepoint: false,
+                    protocols: vec![b"h2".to_vec()],
+                }));
+            let cfg = make_dfm_client_config(
+                default_provider(),
+                &[&version::TLS13],
+                dual,
+                vec![b"h2".to_vec()],
+            );
+            assert!(matches!(
+                ClientConnection::new(cfg, ServerName::try_from("localhost").unwrap()).err(),
+                Some(Error::Dfm(DfmError::InvalidProfile(_)))
+            ));
+        }
+
+        // 3. Codepoint mismatch: offered 17613 -> EE echoes 17513, and vice versa.
+        for &(use_new, wrong_codepoint) in &[(true, 17513u16), (false, 17613u16)] {
+            let profile = make_alps_profile(
+                Some(DfmAlpsSpec {
+                    use_new_codepoint: use_new,
+                    protocols: vec![b"h2".to_vec()],
+                }),
+                false,
+            );
+            assert_eq!(
+                run_ee(
+                    profile,
+                    vec![b"h2".to_vec()],
+                    true,
+                    &[(16, &alpn_h2), (wrong_codepoint, &[])],
+                ),
+                Err(Error::PeerMisbehaved(
+                    PeerMisbehaved::UnsolicitedEncryptedExtension
+                ))
+            );
+        }
+
+        // 4. Unoffered ALPS: CH did not offer ALPS, EE negotiates ALPN h2 and echoes 17613/17513.
+        for codepoint in [17613u16, 17513u16] {
+            let profile = make_alps_profile(None, false);
+            assert_eq!(
+                run_ee(
+                    profile,
+                    vec![b"h2".to_vec()],
+                    true,
+                    &[(16, &alpn_h2), (codepoint, non_empty_alps_payload)],
+                ),
+                Err(Error::PeerMisbehaved(
+                    PeerMisbehaved::UnsolicitedEncryptedExtension
+                ))
+            );
+        }
+
+        // 5. No negotiated ALPN in EE -> both 17613 and 17513 rejected.
+        for &(use_new, codepoint) in &[(true, 17613u16), (false, 17513u16)] {
+            let profile = make_alps_profile(
+                Some(DfmAlpsSpec {
+                    use_new_codepoint: use_new,
+                    protocols: vec![b"h2".to_vec()],
+                }),
+                false,
+            );
+            assert_eq!(
+                run_ee(profile, vec![b"h2".to_vec()], true, &[(codepoint, &[])]),
+                Err(Error::PeerMisbehaved(
+                    PeerMisbehaved::UnsolicitedEncryptedExtension
+                ))
+            );
+        }
+
+        // 6. Negotiated ALPN NOT in ALPS list (`http/1.1` in ALPN, only `h2` in ALPS) -> rejected.
+        {
+            let profile = make_alps_profile(
+                Some(DfmAlpsSpec {
+                    use_new_codepoint: true,
+                    protocols: vec![b"h2".to_vec()],
+                }),
+                false,
+            );
+            assert_eq!(
+                run_ee(
+                    profile,
+                    vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+                    true,
+                    &[(16, &alpn_h1), (17613, &[])],
+                ),
+                Err(Error::PeerMisbehaved(
+                    PeerMisbehaved::UnsolicitedEncryptedExtension
+                ))
+            );
+        }
+
+        // 7. Negotiated ALPN in ALPS list but NOT in client ALPN list (even when
+        //    check_selected_alpn=false) -> rejected because ALPN ∩ ALPS does not contain it.
+        {
+            let profile = make_alps_profile(
+                Some(DfmAlpsSpec {
+                    use_new_codepoint: true,
+                    protocols: vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+                }),
+                false,
+            );
+            assert_eq!(
+                run_ee(
+                    profile,
+                    vec![b"h2".to_vec()],
+                    false,
+                    &[(16, &alpn_h1), (17613, &[])],
+                ),
+                Err(Error::PeerMisbehaved(
+                    PeerMisbehaved::UnsolicitedEncryptedExtension
+                ))
+            );
+        }
+
+        // 8. Duplicate ALPS in EE (`17613` twice, `17513` twice) -> DuplicateExtension,
+        //    and sending BOTH `17613` and `17513` in EE -> UnsolicitedEncryptedExtension.
+        for &(use_new, codepoint) in &[(true, 17613u16), (false, 17513u16)] {
+            let profile = make_alps_profile(
+                Some(DfmAlpsSpec {
+                    use_new_codepoint: use_new,
+                    protocols: vec![b"h2".to_vec()],
+                }),
+                false,
+            );
+            assert_eq!(
+                run_ee(
+                    profile.clone(),
+                    vec![b"h2".to_vec()],
+                    true,
+                    &[(16, &alpn_h2), (codepoint, &[]), (codepoint, &[])],
+                ),
+                Err(Error::InvalidMessage(
+                    crate::InvalidMessage::DuplicateExtension(codepoint)
+                ))
+            );
+            assert_eq!(
+                run_ee(
+                    profile,
+                    vec![b"h2".to_vec()],
+                    true,
+                    &[(16, &alpn_h2), (17613, &[]), (17513, &[])],
+                ),
+                Err(Error::PeerMisbehaved(
+                    PeerMisbehaved::UnsolicitedEncryptedExtension
+                ))
+            );
+        }
+
+        // 9. ServerHello echoing 17613 or 17513 in BOTH TLS 1.3 and TLS 1.2 MUST fail closed.
+        for &(use_new, codepoint) in &[(true, 17613u16), (false, 17513u16)] {
+            for is_tls13 in [true, false] {
+                let profile = make_alps_profile(
+                    Some(DfmAlpsSpec {
+                        use_new_codepoint: use_new,
+                        protocols: vec![b"h2".to_vec()],
+                    }),
+                    true,
+                );
+                let cfg = make_dfm_client_config(
+                    default_provider(),
+                    crate::DEFAULT_VERSIONS,
+                    profile,
+                    vec![b"h2".to_vec()],
+                );
+                let mut client =
+                    ClientConnection::new(cfg, ServerName::try_from("localhost").unwrap()).unwrap();
+                let mut ch_wire = Vec::new();
+                client.write_tls(&mut ch_wire).unwrap();
+                let ch = parse_raw_client_hello(&ch_wire);
+                let sh_wire = if is_tls13 {
+                    build_raw_server_hello_with_extra_ext(
+                        &ch.session_id,
+                        CipherSuite::TLS13_AES_128_GCM_SHA256,
+                        true,
+                        Some((NamedGroup::X25519, &[0x55; 32])),
+                        codepoint,
+                        &[],
+                    )
+                } else {
+                    build_raw_server_hello_with_extra_ext(
+                        &ch.session_id,
+                        CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                        false,
+                        None,
+                        codepoint,
+                        &[],
+                    )
+                };
+                client
+                    .read_tls(&mut sh_wire.as_slice())
+                    .unwrap();
+                assert_eq!(
+                    client.process_new_packets(),
+                    Err(Error::PeerMisbehaved(
+                        PeerMisbehaved::UnsolicitedServerHelloExtension
+                    )),
+                    "SH (tls13={is_tls13}) echoing ALPS {codepoint} must fail closed"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn l2_ech_grease_wire_alignment_hrr_reuse_and_invalid_params() {
+        // 1. Exact wire layout alignment across AEAD IDs (0x0001 AES-128-GCM,
+        //    0x0003 ChaCha20Poly1305) and valid enc_len / payload_len combinations
+        //    (including Chrome 159 `144`, plus `176`, `208`, `1`, `512`, `enc_len=0/32/128`).
+        let valid_specs = [
+            DfmEchGreaseSpec {
+                kdf_id: 0x0001,
+                aead_id: 0x0001,
+                enc_len: 32,
+                payload_len: 144,
+            },
+            DfmEchGreaseSpec {
+                kdf_id: 0x0001,
+                aead_id: 0x0003,
+                enc_len: 32,
+                payload_len: 144,
+            },
+            DfmEchGreaseSpec {
+                kdf_id: 0x0001,
+                aead_id: 0x0003,
+                enc_len: 32,
+                payload_len: 176,
+            },
+            DfmEchGreaseSpec {
+                kdf_id: 0x0002,
+                aead_id: 0x0002,
+                enc_len: 0,
+                payload_len: 1,
+            },
+            DfmEchGreaseSpec {
+                kdf_id: 0x0003,
+                aead_id: 0x0003,
+                enc_len: 128,
+                payload_len: 512,
+            },
+        ];
+
+        for spec in valid_specs {
+            let mut p = minimal_tls13_dfm_profile();
+            p.extensions
+                .push(DfmExtensionTemplate::EchGrease(spec));
+            let cfg = make_dfm_client_config(default_provider(), &[&version::TLS13], p, Vec::new());
+
+            let mut c1 =
+                ClientConnection::new(cfg.clone(), ServerName::try_from("localhost").unwrap())
+                    .unwrap();
+            let mut c2 =
+                ClientConnection::new(cfg.clone(), ServerName::try_from("localhost").unwrap())
+                    .unwrap();
+            let mut w1 = Vec::new();
+            let mut w2 = Vec::new();
+            c1.write_tls(&mut w1).unwrap();
+            c2.write_tls(&mut w2).unwrap();
+            let ch1 = parse_raw_client_hello(&w1);
+            let ch2 = parse_raw_client_hello(&w2);
+
+            let body1 = ch1
+                .ext(65037)
+                .expect("ECH GREASE 65037 must be emitted");
+            let body2 = ch2
+                .ext(65037)
+                .expect("ECH GREASE 65037 must be emitted");
+
+            let expected_len = 10 + usize::from(spec.enc_len) + usize::from(spec.payload_len);
+            assert_eq!(body1.len(), expected_len);
+            assert_eq!(body1[0], 0x00, "ECHClientHelloType must be outer(0)");
+            assert_eq!(u16::from_be_bytes([body1[1], body1[2]]), spec.kdf_id);
+            assert_eq!(u16::from_be_bytes([body1[3], body1[4]]), spec.aead_id);
+            assert_eq!(u16::from_be_bytes([body1[6], body1[7]]), spec.enc_len);
+            let pay_off = 8 + usize::from(spec.enc_len);
+            assert_eq!(
+                u16::from_be_bytes([body1[pay_off], body1[pay_off + 1]]),
+                spec.payload_len
+            );
+            assert_eq!(body1[pay_off + 2..].len(), usize::from(spec.payload_len));
+            if spec.payload_len >= 16 {
+                assert_ne!(
+                    body1, body2,
+                    "per-connection ECH GREASE must be freshly random"
+                );
+            }
+        }
+
+        // 2. HRR CH2 verbatim reuse for ChaCha20Poly1305 (aead_id = 0x0003, payload_len = 176).
+        {
+            let spec = DfmEchGreaseSpec {
+                kdf_id: 0x0001,
+                aead_id: 0x0003,
+                enc_len: 32,
+                payload_len: 176,
+            };
+            let mut p = minimal_tls13_dfm_profile();
+            p.extensions
+                .push(DfmExtensionTemplate::EchGrease(spec));
+            let cfg = make_dfm_client_config(default_provider(), &[&version::TLS13], p, Vec::new());
+
+            let p256_srv = CryptoProvider {
+                kx_groups: vec![kx_group::SECP256R1],
+                ..crate::crypto::ring::default_provider()
+            };
+            let mut client =
+                ClientConnection::new(cfg, ServerName::try_from("localhost").unwrap()).unwrap();
+            let mut server =
+                ServerConnection::new(make_server_config(p256_srv, &[&version::TLS13])).unwrap();
+            let ch1 = parse_raw_client_hello(
+                &transfer_client_to_server(&mut client, &mut server).unwrap(),
+            );
+            let _ = transfer_server_to_client(&mut server, &mut client).unwrap();
+            let ch2 = parse_raw_client_hello(
+                &transfer_client_to_server(&mut client, &mut server).unwrap(),
+            );
+            assert_eq!(ch2.ext(65037), ch1.ext(65037));
+            assert_eq!(ch2.ext(65037).unwrap().len(), 10 + 32 + 176);
+            complete_handshake(&mut client, &mut server).unwrap();
+            assert_bidirectional_app_data(&mut client, &mut server);
+        }
+
+        // 3. Invalid ECH GREASE specs rejected before sending any bytes.
+        let invalid_specs = [
+            DfmEchGreaseSpec {
+                kdf_id: 0x0001,
+                aead_id: 0x0001,
+                enc_len: 32,
+                payload_len: 0,
+            },
+            DfmEchGreaseSpec {
+                kdf_id: 0x0001,
+                aead_id: 0x0001,
+                enc_len: 32,
+                payload_len: crate::dfm::MAX_ECH_GREASE_PAYLOAD_LEN + 1,
+            },
+            DfmEchGreaseSpec {
+                kdf_id: 0x0001,
+                aead_id: 0x0001,
+                enc_len: crate::dfm::MAX_ECH_GREASE_ENC_LEN + 1,
+                payload_len: 144,
+            },
+            DfmEchGreaseSpec {
+                kdf_id: 0x0000,
+                aead_id: 0x0001,
+                enc_len: 32,
+                payload_len: 144,
+            },
+            DfmEchGreaseSpec {
+                kdf_id: 0x0001,
+                aead_id: 0x0000,
+                enc_len: 32,
+                payload_len: 144,
+            },
+        ];
+        for bad in invalid_specs {
+            let mut p = minimal_tls13_dfm_profile();
+            p.extensions
+                .push(DfmExtensionTemplate::EchGrease(bad));
+            let cfg = make_dfm_client_config(default_provider(), &[&version::TLS13], p, Vec::new());
+            assert!(
+                matches!(
+                    ClientConnection::new(cfg, ServerName::try_from("localhost").unwrap()).err(),
+                    Some(Error::Dfm(DfmError::InvalidProfile(_)))
+                ),
+                "invalid ECH GREASE spec {bad:?} must fail before send"
+            );
+        }
+
+        // 4. Duplicate ECH GREASE in profile rejected, and EE echoing 65037 fails closed.
+        {
+            let spec = DfmEchGreaseSpec {
+                kdf_id: 0x0001,
+                aead_id: 0x0001,
+                enc_len: 32,
+                payload_len: 144,
+            };
+            let mut dup = minimal_tls13_dfm_profile();
+            dup.extensions
+                .push(DfmExtensionTemplate::EchGrease(spec));
+            dup.extensions
+                .push(DfmExtensionTemplate::EchGrease(spec));
+            let cfg =
+                make_dfm_client_config(default_provider(), &[&version::TLS13], dup, Vec::new());
+            assert_eq!(
+                ClientConnection::new(cfg, ServerName::try_from("localhost").unwrap()).err(),
+                Some(Error::Dfm(DfmError::DuplicateExtension(65037)))
+            );
+
+            let key_log = Arc::new(CaptureKeyLog::default());
+            let mut p = minimal_tls13_dfm_profile();
+            p.extensions
+                .push(DfmExtensionTemplate::EchGrease(spec));
+            let mut cfg = ClientConfig::builder_with_provider(default_provider().into())
+                .with_protocol_versions(&[&version::TLS13])
+                .unwrap()
+                .with_root_certificates(ecdsa_p256_roots())
+                .with_no_client_auth();
+            cfg.key_log = key_log.clone();
+            cfg.dfm_profile = Some(Arc::new(p));
+            let mut client =
+                ClientConnection::new(Arc::new(cfg), ServerName::try_from("localhost").unwrap())
+                    .unwrap();
+            assert_eq!(
+                drive_synthetic_tls13_flight_to_finished(
+                    &mut client,
+                    &key_log,
+                    // Syntactically valid ServerEncryptedClientHello (1 unknown-version config).
+                    &[(65037, &[0x00, 0x04, 0xfe, 0x00, 0x00, 0x00])],
+                    SyntheticCertFlight::Plain,
+                ),
+                Err(Error::PeerMisbehaved(
+                    PeerMisbehaved::UnsolicitedEncryptedExtension
+                ))
+            );
+        }
+    }
 }

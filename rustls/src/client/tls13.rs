@@ -26,8 +26,12 @@ use crate::hash_hs::{HandshakeHash, HandshakeHashBuffer};
 use crate::log::{debug, trace, warn};
 use crate::msgs::base::{Payload, PayloadU8};
 use crate::msgs::ccs::ChangeCipherSpecPayload;
-use crate::msgs::codec::{Codec, Reader};
+// PRISMITM-DFM: `ExpectCompressedCertificate` now uses `read_bytes`/`read_bytes_with_limit` instead of `Reader::init`.
+use crate::msgs::codec::Codec;
 use crate::msgs::enums::{ExtensionType, KeyUpdateRequest};
+// PRISMITM-DFM: Import bounded 100 KiB decompressed certificate-chain ceiling for DFM RFC 8879.
+#[cfg(feature = "dfm")]
+use crate::msgs::handshake::DFM_COMPRESSED_CERTIFICATE_MAX_SIZE_LIMIT;
 use crate::msgs::handshake::{
     CERTIFICATE_MAX_SIZE_LIMIT, CertificatePayloadTls13, ClientExtensions, EchConfigPayload,
     HandshakeMessagePayload, HandshakePayload, KeyShareEntry, NewSessionTicketPayloadTls13,
@@ -523,10 +527,19 @@ fn validate_encrypted_extensions(
     common: &mut CommonState,
     hello: &ClientHelloDetails,
     exts: &ServerExtensions<'_>,
-    // PRISMITM-DFM: Enforce RFC 8446 §4.2/§4.3.1 EE extension context when DfmProfile is active (R7).
+    // PRISMITM-DFM: Enforce RFC 8446 §4.2/§4.3.1 EE extension context and optional ALPS
+    // (17513/17613) consumption when DfmProfile is active (R7 / L2).
     dfm_active: bool,
+    allowed_alps_codepoint: Option<u16>,
 ) -> Result<(), Error> {
-    if hello.server_sent_unsolicited_extensions(exts, &[]) {
+    // PRISMITM-DFM: Exempt only the CH-offered ALPS codepoint when ALPN ∩ ALPS matched in EE
+    // without ever adding 17513/17613 to `sent_extensions`.
+    let allowed_unsolicited_buf = allowed_alps_codepoint.map(ExtensionType::from);
+    let allowed_unsolicited: &[ExtensionType] = match &allowed_unsolicited_buf {
+        Some(ext) => core::slice::from_ref(ext),
+        None => &[],
+    };
+    if hello.server_sent_unsolicited_extensions(exts, allowed_unsolicited) {
         return Err(common.send_fatal_alert(
             AlertDescription::UnsupportedExtension,
             PeerMisbehaved::UnsolicitedEncryptedExtension,
@@ -541,13 +554,14 @@ fn validate_encrypted_extensions(
     }
 
     // PRISMITM-DFM: In DFM mode, block CH/CT-only extensions in TLS 1.3 EE (status_request(5)
-    // and any unknown extension other than RFC 8446 §4.2.7 supported_groups(10), R7).
+    // and any unknown extension other than RFC 8446 §4.2.7 supported_groups(10) or the
+    // negotiated CH-offered ALPS codepoint 17513/17613, R7 / L2).
     if dfm_active {
         let supported_groups_id = u16::from(ExtensionType::EllipticCurves);
         let has_disallowed_unknown = exts
             .unknown_extensions
             .iter()
-            .any(|&id| id != supported_groups_id);
+            .any(|&id| id != supported_groups_id && allowed_alps_codepoint != Some(id));
         if exts
             .certificate_status_request_ack
             .is_some()
@@ -606,12 +620,47 @@ impl State<ClientConnectionData> for ExpectEncryptedExtensions {
         debug!("TLS1.3 encrypted extensions: {exts:?}");
         self.transcript.add_message(&m);
 
-        // PRISMITM-DFM: Pass active DFM flag into EE validation (R7).
+        // PRISMITM-DFM: Pass active DFM flag and negotiated ALPS codepoint into EE validation (R7 / L2).
         #[cfg(feature = "dfm")]
-        let dfm_active = cx.data.dfm_offered.is_some();
+        let (dfm_active, allowed_alps_codepoint) = match &cx.data.dfm_offered {
+            Some(dfm) => {
+                let allowed_alps = dfm
+                    .alps
+                    .as_ref()
+                    .filter(|alps| {
+                        self.hello
+                            .sent_extensions
+                            .contains(&ExtensionType::ALProtocolNegotiation)
+                            && exts
+                                .selected_protocol
+                                .as_ref()
+                                .map(|selected| {
+                                    let proto = selected.as_ref().as_ref();
+                                    self.hello
+                                        .alpn_protocols
+                                        .iter()
+                                        .any(|offered| offered.as_ref() == proto)
+                                        && alps
+                                            .protocols
+                                            .iter()
+                                            .any(|offered| offered.as_slice() == proto)
+                                })
+                                .unwrap_or(false)
+                    })
+                    .map(|alps| alps.codepoint);
+                (true, allowed_alps)
+            }
+            None => (false, None),
+        };
         #[cfg(not(feature = "dfm"))]
-        let dfm_active = false;
-        validate_encrypted_extensions(cx.common, &self.hello, exts, dfm_active)?;
+        let (dfm_active, allowed_alps_codepoint) = (false, None);
+        validate_encrypted_extensions(
+            cx.common,
+            &self.hello,
+            exts,
+            dfm_active,
+            allowed_alps_codepoint,
+        )?;
         hs::process_alpn_protocol(
             cx.common,
             &self.hello.alpn_protocols,
@@ -1148,7 +1197,21 @@ impl State<ClientConnectionData> for ExpectCompressedCertificate {
             ));
         };
 
-        if compressed_cert.uncompressed_len as usize > CERTIFICATE_MAX_SIZE_LIMIT {
+        // PRISMITM-DFM: Allow up to 100 KiB decompressed certificate chain only when DfmProfile is active (C-07).
+        #[cfg(feature = "dfm")]
+        let dfm_active = cx.data.dfm_offered.is_some();
+        #[cfg(not(feature = "dfm"))]
+        let dfm_active = false;
+        #[cfg(feature = "dfm")]
+        let max_uncompressed_len = if dfm_active {
+            DFM_COMPRESSED_CERTIFICATE_MAX_SIZE_LIMIT
+        } else {
+            CERTIFICATE_MAX_SIZE_LIMIT
+        };
+        #[cfg(not(feature = "dfm"))]
+        let max_uncompressed_len = CERTIFICATE_MAX_SIZE_LIMIT;
+
+        if compressed_cert.uncompressed_len as usize > max_uncompressed_len {
             return Err(cx.common.send_fatal_alert(
                 AlertDescription::BadCertificate,
                 InvalidMessage::MessageTooLarge,
@@ -1165,15 +1228,31 @@ impl State<ClientConnectionData> for ExpectCompressedCertificate {
             ));
         }
 
-        let cert_payload =
-            match CertificatePayloadTls13::read(&mut Reader::init(&decompress_buffer)) {
-                Ok(cm) => cm,
-                Err(err) => {
-                    return Err(cx
-                        .common
-                        .send_fatal_alert(AlertDescription::BadCertificate, err));
-                }
-            };
+        // PRISMITM-DFM: Parse decompressed CertificatePayloadTls13 with `read_bytes` (rejecting
+        // trailing dirty bytes) and apply the 100 KiB list ceiling only when DfmProfile is active.
+        let cert_payload_res = if dfm_active {
+            #[cfg(feature = "dfm")]
+            {
+                CertificatePayloadTls13::read_bytes_with_limit(
+                    &decompress_buffer,
+                    DFM_COMPRESSED_CERTIFICATE_MAX_SIZE_LIMIT,
+                )
+            }
+            #[cfg(not(feature = "dfm"))]
+            {
+                CertificatePayloadTls13::read_bytes(&decompress_buffer)
+            }
+        } else {
+            CertificatePayloadTls13::read_bytes(&decompress_buffer)
+        };
+        let cert_payload = match cert_payload_res {
+            Ok(cm) => cm,
+            Err(err) => {
+                return Err(cx
+                    .common
+                    .send_fatal_alert(AlertDescription::BadCertificate, err));
+            }
+        };
         trace!(
             "Server certificate decompressed using {:?} ({} bytes -> {})",
             compressed_cert.alg,
