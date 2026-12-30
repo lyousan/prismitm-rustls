@@ -67,6 +67,7 @@ static DISALLOWED_TLS13_EXTS: &[ExtensionType] = &[
 
 /// `early_data_key_schedule` is `Some` if we sent the
 /// "early_data" extension to the server.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn handle_server_hello(
     cx: &mut ClientContext<'_>,
     server_hello: &ServerHelloPayload,
@@ -74,12 +75,22 @@ pub(super) fn handle_server_hello(
     suite: &'static Tls13CipherSuite,
     mut transcript: HandshakeHash,
     early_data_key_schedule: Option<KeyScheduleEarly>,
-    our_key_share: Box<dyn ActiveKeyExchange>,
+    our_key_share: Option<Box<dyn ActiveKeyExchange>>,
+    #[cfg(feature = "dfm")] dfm_key_shares: Vec<Box<dyn ActiveKeyExchange>>,
     server_hello_msg: &Message<'_>,
     ech_state: Option<EchState>,
     input: ClientHelloInput,
 ) -> hs::NextStateOrError<'static> {
     validate_server_hello(cx.common, server_hello)?;
+
+    // PRISMITM-DFM: Enforce RFC 8446 §4.1.3 legacy_session_id_echo check in DFM mode.
+    #[cfg(feature = "dfm")]
+    if input.config.dfm_profile.is_some() && server_hello.session_id != input.session_id {
+        return Err(cx.common.send_fatal_alert(
+            AlertDescription::IllegalParameter,
+            Error::Dfm(crate::dfm::DfmError::ServerHelloSessionIdMismatch),
+        ));
+    }
 
     let their_key_share = server_hello
         .key_share
@@ -108,13 +119,53 @@ pub(super) fn handle_server_hello(
         _ => None,
     };
 
-    let our_key_share = KeyExchangeChoice::new(&config, cx, our_key_share, their_key_share)
-        .map_err(|_| {
-            cx.common.send_fatal_alert(
-                AlertDescription::IllegalParameter,
-                PeerMisbehaved::WrongGroupForKeyShare,
+    // PRISMITM-DFM: Bind ServerHello key_share strictly to an active share actually sent in CH1/CH2.
+    let our_key_share = {
+        #[cfg(feature = "dfm")]
+        let is_dfm = config.dfm_profile.is_some();
+        #[cfg(not(feature = "dfm"))]
+        let is_dfm = false;
+
+        if is_dfm {
+            #[cfg(feature = "dfm")]
+            {
+                let Some(matched) = dfm_key_shares
+                    .into_iter()
+                    .find(|akx| akx.group() == their_key_share.group)
+                else {
+                    return Err(cx.common.send_fatal_alert(
+                        AlertDescription::IllegalParameter,
+                        PeerMisbehaved::WrongGroupForKeyShare,
+                    ));
+                };
+                let Some(actual_skxg) =
+                    config.find_kx_group(their_key_share.group, ProtocolVersion::TLSv1_3)
+                else {
+                    return Err(cx.common.send_fatal_alert(
+                        AlertDescription::IllegalParameter,
+                        PeerMisbehaved::WrongGroupForKeyShare,
+                    ));
+                };
+                cx.common.kx_state = KxState::Start(actual_skxg);
+                KeyExchangeChoice::Whole(matched)
+            }
+            #[cfg(not(feature = "dfm"))]
+            unreachable!()
+        } else {
+            KeyExchangeChoice::new(
+                &config,
+                cx,
+                our_key_share.expect("key_share must be present for TLS 1.3"),
+                their_key_share,
             )
-        })?;
+            .map_err(|_| {
+                cx.common.send_fatal_alert(
+                    AlertDescription::IllegalParameter,
+                    PeerMisbehaved::WrongGroupForKeyShare,
+                )
+            })?
+        }
+    };
 
     let key_schedule_pre_handshake = match (server_hello.preshared_key, early_data_key_schedule) {
         (Some(selected_psk), Some(early_key_schedule)) => {
@@ -215,10 +266,17 @@ pub(super) fn handle_server_hello(
     }
 
     // Remember what KX group the server liked for next time.
-    config
-        .resumption
-        .store
-        .set_kx_hint(server_name.clone(), their_key_share.group);
+    // PRISMITM-DFM: Keep DFM connections stateless across handshakes.
+    #[cfg(feature = "dfm")]
+    let skip_kx_hint = config.dfm_profile.is_some();
+    #[cfg(not(feature = "dfm"))]
+    let skip_kx_hint = false;
+    if !skip_kx_hint {
+        config
+            .resumption
+            .store
+            .set_kx_hint(server_name.clone(), their_key_share.group);
+    }
 
     // If we change keying when a subsequent handshake message is being joined,
     // the two halves will have different record layer protections.  Disallow this.
@@ -296,7 +354,13 @@ fn validate_server_hello(
     common: &mut CommonState,
     server_hello: &ServerHelloPayload,
 ) -> Result<(), Error> {
-    if !server_hello.only_contains(ALLOWED_PLAINTEXT_EXTS) {
+    // PRISMITM-DFM: Also reject any unknown extensions in TLS 1.3 ServerHello
+    // because `only_contains` only inspects known struct fields.
+    if !server_hello.only_contains(ALLOWED_PLAINTEXT_EXTS)
+        || !server_hello
+            .unknown_extensions
+            .is_empty()
+    {
         return Err(common.send_fatal_alert(
             AlertDescription::UnsupportedExtension,
             PeerMisbehaved::UnexpectedCleartextExtension,
@@ -988,6 +1052,20 @@ impl State<ClientConnectionData> for ExpectCompressedCertificate {
             HandshakePayload::CompressedCertificate
         )?;
 
+        // PRISMITM-DFM: Require selected compression algorithm to be in both CH1 offer and active decompressors.
+        #[cfg(feature = "dfm")]
+        if let Some(dfm) = &cx.data.dfm_offered {
+            if !dfm
+                .cert_compression_algs
+                .contains(&compressed_cert.alg)
+            {
+                return Err(cx.common.send_fatal_alert(
+                    AlertDescription::BadCertificate,
+                    PeerMisbehaved::SelectedUnofferedCertCompression,
+                ));
+            }
+        }
+
         let selected_decompressor = self
             .config
             .cert_decompressors
@@ -1183,6 +1261,26 @@ impl State<ClientConnectionData> for ExpectCertificateVerify<'_> {
             })?;
 
         // 2. Verify their signature on the handshake.
+        // PRISMITM-DFM: Enforce CertificateVerify scheme was both actually offered in CH1
+        // and present in the active verifier set (reject advertise-only ML-DSA / unoffered schemes).
+        #[cfg(feature = "dfm")]
+        if let Some(dfm) = &cx.data.dfm_offered {
+            if !dfm
+                .active_sig_schemes
+                .contains(&cert_verify.scheme)
+                || !self
+                    .config
+                    .verifier
+                    .supported_verify_schemes()
+                    .contains(&cert_verify.scheme)
+            {
+                return Err(cx.common.send_fatal_alert(
+                    AlertDescription::IllegalParameter,
+                    PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme,
+                ));
+            }
+        }
+
         let handshake_hash = self.transcript.current_hash();
         let sig_verified = self
             .config
@@ -1525,6 +1623,12 @@ impl ExpectTraffic {
         cx: &mut ClientContext<'_>,
         nst: &NewSessionTicketPayloadTls13,
     ) -> Result<(), Error> {
+        // PRISMITM-DFM: Never cache TLS 1.3 resumption tickets when DfmProfile is active.
+        #[cfg(feature = "dfm")]
+        if cx.data.dfm_offered.is_some() {
+            return Ok(());
+        }
+
         let mut kcx = KernelContext {
             peer_certificates: cx.common.peer_certificates.as_ref(),
             protocol: cx.common.protocol,

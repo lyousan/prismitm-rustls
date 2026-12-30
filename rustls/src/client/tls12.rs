@@ -896,6 +896,25 @@ impl State<ClientConnectionData> for ExpectServerDone<'_> {
 
             // Check the signature is compatible with the ciphersuite.
             let sig = &st.server_kx.kx_sig;
+            // PRISMITM-DFM: Enforce SKE signature scheme was both actually offered in CH1
+            // and present in the active verifier set (reject advertise-only ML-DSA / unoffered schemes).
+            #[cfg(feature = "dfm")]
+            if let Some(dfm) = &cx.data.dfm_offered {
+                if !dfm
+                    .active_sig_schemes
+                    .contains(&sig.scheme)
+                    || !st
+                        .config
+                        .verifier
+                        .supported_verify_schemes()
+                        .contains(&sig.scheme)
+                {
+                    return Err(cx.common.send_fatal_alert(
+                        AlertDescription::IllegalParameter,
+                        PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme,
+                    ));
+                }
+            }
             if !SupportedCipherSuite::from(suite)
                 .usable_for_signature_algorithm(sig.scheme.algorithm())
             {
@@ -933,9 +952,27 @@ impl State<ClientConnectionData> for ExpectServerDone<'_> {
             &st.server_kx.kx_params,
         )?;
         let maybe_skxg = match &kx_params {
-            ServerKeyExchangeParams::Ecdh(ecdh) => st
-                .config
-                .find_kx_group(ecdh.curve_params.named_group, ProtocolVersion::TLSv1_2),
+            ServerKeyExchangeParams::Ecdh(ecdh) => {
+                // PRISMITM-DFM: Enforce SKE named group was both actually offered in CH1
+                // and active in the CryptoProvider (reject advertise-only P-521 / unoffered groups).
+                #[cfg(feature = "dfm")]
+                let offered_ok = cx
+                    .data
+                    .dfm_offered
+                    .as_ref()
+                    .map_or(true, |dfm| {
+                        dfm.active_groups
+                            .contains(&ecdh.curve_params.named_group)
+                    });
+                #[cfg(not(feature = "dfm"))]
+                let offered_ok = true;
+                offered_ok
+                    .then(|| {
+                        st.config
+                            .find_kx_group(ecdh.curve_params.named_group, ProtocolVersion::TLSv1_2)
+                    })
+                    .flatten()
+            }
             ServerKeyExchangeParams::Dh(dh) => {
                 let ffdhe_group = dh.as_ffdhe_group();
 
@@ -1218,6 +1255,12 @@ impl ExpectFinished {
             lifetime,
             self.using_ems,
         );
+
+        // PRISMITM-DFM: Never cache TLS 1.2 resumption sessions when DfmProfile is active.
+        #[cfg(feature = "dfm")]
+        if self.config.dfm_profile.is_some() {
+            return;
+        }
 
         self.config
             .resumption

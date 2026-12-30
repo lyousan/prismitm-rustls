@@ -253,7 +253,8 @@ pub struct ClientConfig {
     pub(super) versions: versions::EnabledVersions,
 
     /// How to verify the server certificate chain.
-    pub(super) verifier: Arc<dyn verify::ServerCertVerifier>,
+    // PRISMITM-DFM: Allow crate::dfm::engine to inspect verifier supported schemes.
+    pub(crate) verifier: Arc<dyn verify::ServerCertVerifier>,
 
     /// How to decompress the server's certificate chain.
     ///
@@ -286,7 +287,8 @@ pub struct ClientConfig {
     pub cert_compression_cache: Arc<compress::CompressionCache>,
 
     /// How to offer Encrypted Client Hello (ECH). The default is to not offer ECH.
-    pub(super) ech_mode: Option<EchMode>,
+    // PRISMITM-DFM: Allow crate::dfm::engine to reject real ECH alongside DfmProfile.
+    pub(crate) ech_mode: Option<EchMode>,
 
     /// Request a specific number of TLS 1.3 session tickets via [RFC 9149].
     ///
@@ -294,6 +296,11 @@ pub struct ClientConfig {
     ///
     /// [RFC 9149]: https://datatracker.ietf.org/doc/html/rfc9149
     pub send_ticket_request: Option<TicketRequest>,
+
+    // PRISMITM-DFM: Optional L1 ClientHello full-control profile (ADR-0026).
+    /// Optional strategy-only L1 ClientHello full-control profile.
+    #[cfg(feature = "dfm")]
+    pub dfm_profile: Option<Arc<crate::dfm::DfmProfile>>,
 }
 
 /// Desired session ticket counts for the RFC 9149 `ticket_request` extension.
@@ -444,7 +451,8 @@ impl ClientConfig {
             .any(|cs| cs.usable_for_protocol(proto))
     }
 
-    pub(super) fn find_cipher_suite(
+    // PRISMITM-DFM: Allow crate::dfm::engine to check active cipher suites and kx groups.
+    pub(crate) fn find_cipher_suite(
         &self,
         suite: CipherSuite,
         protocol: Protocol,
@@ -456,7 +464,8 @@ impl ClientConfig {
             .find(|&scs| scs.suite() == suite && scs.usable_for_protocol(protocol))
     }
 
-    pub(super) fn find_kx_group(
+    // PRISMITM-DFM: Allow crate::dfm::engine to check active kx groups.
+    pub(crate) fn find_kx_group(
         &self,
         group: NamedGroup,
         version: ProtocolVersion,
@@ -1075,6 +1084,9 @@ impl std::error::Error for EarlyDataError {}
 pub struct ClientConnectionData {
     pub(super) early_data: EarlyData,
     pub(super) ech_status: EchStatus,
+    // PRISMITM-DFM: Snapshot of offered active DFM parameters for peer validation.
+    #[cfg(feature = "dfm")]
+    pub(super) dfm_offered: Option<crate::dfm::DfmOfferedSnapshot>,
 }
 
 impl ClientConnectionData {
@@ -1082,6 +1094,9 @@ impl ClientConnectionData {
         Self {
             early_data: EarlyData::new(),
             ech_status: EchStatus::NotOffered,
+            // PRISMITM-DFM: Initialized when DfmProfile emits ClientHello.
+            #[cfg(feature = "dfm")]
+            dfm_offered: None,
         }
     }
 }

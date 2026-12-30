@@ -312,6 +312,8 @@ macro_rules! extension_struct {
         }
 
         impl<'a> core::fmt::Debug for $struct_name$(<$struct_lt>)*  {
+            // PRISMITM-DFM: Propagated meta_attr may include doc comments alongside cfg attributes.
+            #[allow(unused_doc_comments)]
             fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
                 let mut ds = f.debug_struct(stringify!($struct_name));
                 $(
@@ -320,6 +322,8 @@ macro_rules! extension_struct {
                     }
                 )*
                 $($(
+                    // PRISMITM-DFM: Propagate field cfg attributes to Debug impl.
+                    $(#[$meta_attr])*
                     ds.field(stringify!($meta_slot), &self.$meta_slot);
                 )+)*
                 ds.finish_non_exhaustive()
