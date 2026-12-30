@@ -656,6 +656,13 @@ impl CommonState {
             .set_max_fragment_size(new)
     }
 
+    // PRISMITM-DFM: Tighten outbound record plaintext ceiling from negotiated RFC 8449 limit.
+    #[cfg(feature = "dfm")]
+    pub(crate) fn clamp_outbound_record_payload_limit(&mut self, max_payload_len: usize) {
+        self.message_fragmenter
+            .clamp_max_fragment_payload_len(max_payload_len);
+    }
+
     pub(crate) fn get_alpn_protocol(&self) -> Option<&[u8]> {
         self.alpn_protocol
             .as_ref()

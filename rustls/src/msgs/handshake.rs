@@ -1263,6 +1263,10 @@ extension_struct! {
         /// Encrypted inner client hello response (draft-ietf-tls-esni)
         ExtensionType::EncryptedClientHello =>
             pub(crate) encrypted_client_hello_ack: Option<ServerEncryptedClientHello>,
+
+        // PRISMITM-DFM: Record size limit (RFC 8449).
+        ExtensionType::RecordSizeLimit =>
+            pub(crate) record_size_limit: Option<u16>,
     } + {
         pub(crate) unknown_extensions: BTreeSet<u16>,
     }
@@ -1288,6 +1292,8 @@ impl ServerExtensions<'_> {
             early_data_ack,
             ticket_request,
             encrypted_client_hello_ack,
+            // PRISMITM-DFM: Preserve RFC 8449 record_size_limit in into_owned.
+            record_size_limit,
             unknown_extensions,
         } = self;
         ServerExtensions {
@@ -1308,6 +1314,7 @@ impl ServerExtensions<'_> {
             early_data_ack,
             ticket_request,
             encrypted_client_hello_ack,
+            record_size_limit,
             unknown_extensions,
         }
     }
@@ -1485,6 +1492,10 @@ extension_struct! {
     } + {
         /// Records decoding order of records, and controls encoding order.
         pub(crate) order: Option<Vec<ExtensionType>>,
+
+        // PRISMITM-DFM: Records presence of misplaced RFC 8449 ext 28 for DFM illegal_parameter handling.
+        #[cfg(feature = "dfm")]
+        pub(crate) has_record_size_limit: bool,
     }
 }
 
@@ -1496,6 +1507,8 @@ impl HelloRetryRequestExtensions<'_> {
             supported_versions,
             encrypted_client_hello,
             order,
+            #[cfg(feature = "dfm")]
+            has_record_size_limit,
         } = self;
         HelloRetryRequestExtensions {
             key_share,
@@ -1503,6 +1516,8 @@ impl HelloRetryRequestExtensions<'_> {
             supported_versions,
             encrypted_client_hello: encrypted_client_hello.map(|x| x.into_owned()),
             order,
+            #[cfg(feature = "dfm")]
+            has_record_size_limit,
         }
     }
 }
@@ -1529,15 +1544,33 @@ impl<'a> Codec<'a> for HelloRetryRequestExtensions<'a> {
 
         let len = usize::from(u16::read(r)?);
         let mut sub = r.sub(len)?;
+        #[cfg(feature = "dfm")]
+        let mut saw_record_size_limit = false;
 
         while sub.any_left() {
-            let typ = out.read_one(&mut sub, |_unk| {
+            let typ = out.read_one(&mut sub, |unk| {
+                // PRISMITM-DFM: Defer single misplaced RFC 8449 ext 28 to HRR handling so DFM
+                // connections that offered RSL send fatal illegal_parameter while non-DFM /
+                // unsolicited connections preserve UnknownHelloRetryRequestExtension.
+                #[cfg(feature = "dfm")]
+                if unk == ExtensionType::RecordSizeLimit {
+                    if saw_record_size_limit {
+                        return Err(InvalidMessage::DuplicateExtension(u16::from(unk)));
+                    }
+                    saw_record_size_limit = true;
+                    return Ok(());
+                }
+                let _ = unk;
                 Err(InvalidMessage::UnknownHelloRetryRequestExtension)
             })?;
 
             order.push(typ);
         }
 
+        #[cfg(feature = "dfm")]
+        {
+            out.has_record_size_limit = saw_record_size_limit;
+        }
         out.order = Some(order);
         Ok(out)
     }
@@ -1750,6 +1783,10 @@ extension_struct! {
     pub(crate) struct CertificateExtensions<'a> {
         ExtensionType::StatusRequest =>
             pub(crate) status: Option<CertificateStatus<'a>>,
+    } + {
+        // PRISMITM-DFM: Records presence of misplaced RFC 8449 ext 28 for DFM illegal_parameter handling.
+        #[cfg(feature = "dfm")]
+        pub(crate) has_record_size_limit: bool,
     }
 }
 
@@ -1757,6 +1794,8 @@ impl CertificateExtensions<'_> {
     fn into_owned(self) -> CertificateExtensions<'static> {
         CertificateExtensions {
             status: self.status.map(|s| s.into_owned()),
+            #[cfg(feature = "dfm")]
+            has_record_size_limit: self.has_record_size_limit,
         }
     }
 }
@@ -1775,13 +1814,31 @@ impl<'a> Codec<'a> for CertificateExtensions<'a> {
 
         let len = usize::from(u16::read(r)?);
         let mut sub = r.sub(len)?;
+        #[cfg(feature = "dfm")]
+        let mut saw_record_size_limit = false;
 
         while sub.any_left() {
-            out.read_one(&mut sub, |_unk| {
+            out.read_one(&mut sub, |unk| {
+                // PRISMITM-DFM: Defer single misplaced RFC 8449 ext 28 to Certificate handling
+                // so DFM clients send fatal illegal_parameter while non-DFM / server paths
+                // preserve UnknownCertificateExtension.
+                #[cfg(feature = "dfm")]
+                if unk == ExtensionType::RecordSizeLimit {
+                    if saw_record_size_limit {
+                        return Err(InvalidMessage::DuplicateExtension(u16::from(unk)));
+                    }
+                    saw_record_size_limit = true;
+                    return Ok(());
+                }
+                let _ = unk;
                 Err(InvalidMessage::UnknownCertificateExtension)
             })?;
         }
 
+        #[cfg(feature = "dfm")]
+        {
+            out.has_record_size_limit = saw_record_size_limit;
+        }
         Ok(out)
     }
 }
@@ -2338,6 +2395,11 @@ extension_struct! {
 
         ExtensionType::CompressCertificate =>
             pub(crate) certificate_compression_algorithms: Option<Vec<CertificateCompressionAlgorithm>>,
+    } + {
+        // PRISMITM-DFM: Preserve misplaced RFC 8449 ext 28 presence before DuplicateExtensionChecker
+        // is dropped so DFM TLS 1.3 CertificateRequest handling can send fatal illegal_parameter.
+        #[cfg(feature = "dfm")]
+        pub(crate) has_record_size_limit: bool,
     }
 }
 
@@ -2360,6 +2422,14 @@ impl Codec<'_> for CertificateRequestExtensions {
 
         while sub.any_left() {
             out.read_one(&mut sub, |unknown| checker.check(unknown))?;
+        }
+
+        // PRISMITM-DFM: Record misplaced RFC 8449 ext 28 before dropping DuplicateExtensionChecker.
+        #[cfg(feature = "dfm")]
+        {
+            out.has_record_size_limit = checker
+                .0
+                .contains(&u16::from(ExtensionType::RecordSizeLimit));
         }
 
         if out
@@ -2440,6 +2510,11 @@ extension_struct! {
     pub(crate) struct NewSessionTicketExtensions {
         ExtensionType::EarlyData =>
             pub(crate) max_early_data_size: Option<u32>,
+    } + {
+        // PRISMITM-DFM: Preserve misplaced RFC 8449 ext 28 presence before DuplicateExtensionChecker
+        // is dropped so DFM TLS 1.3 NewSessionTicket handling can send fatal illegal_parameter.
+        #[cfg(feature = "dfm")]
+        pub(crate) has_record_size_limit: bool,
     }
 }
 
@@ -2462,6 +2537,14 @@ impl Codec<'_> for NewSessionTicketExtensions {
 
         while sub.any_left() {
             out.read_one(&mut sub, |unknown| checker.check(unknown))?;
+        }
+
+        // PRISMITM-DFM: Record misplaced RFC 8449 ext 28 before dropping DuplicateExtensionChecker.
+        #[cfg(feature = "dfm")]
+        {
+            out.has_record_size_limit = checker
+                .0
+                .contains(&u16::from(ExtensionType::RecordSizeLimit));
         }
 
         Ok(out)

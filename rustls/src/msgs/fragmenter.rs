@@ -68,6 +68,16 @@ impl MessageFragmenter {
         };
         Ok(())
     }
+
+    // PRISMITM-DFM: Tighten outbound plaintext payload fragment ceiling for RFC 8449 without
+    // relaxing any smaller caller-configured `max_fragment_size`.
+    #[cfg(feature = "dfm")]
+    pub(crate) fn clamp_max_fragment_payload_len(&mut self, max_payload_len: usize) {
+        debug_assert!(max_payload_len > 0 && max_payload_len <= MAX_FRAGMENT_LEN);
+        if max_payload_len > 0 && max_payload_len < self.max_frag {
+            self.max_frag = max_payload_len;
+        }
+    }
 }
 
 /// An iterator over borrowed fragments of a payload

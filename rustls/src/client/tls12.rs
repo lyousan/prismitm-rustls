@@ -89,6 +89,17 @@ mod server_hello {
                 });
             }
 
+            // PRISMITM-DFM: Negotiate RFC 8449 record_size_limit in TLS 1.2 ServerHello.
+            #[cfg(feature = "dfm")]
+            if let Some(dfm) = &cx.data.dfm_offered {
+                crate::dfm::engine::apply_peer_record_size_limit(
+                    cx.common,
+                    dfm.offered_record_size_limit,
+                    server_hello.record_size_limit,
+                    ProtocolVersion::TLSv1_2,
+                )?;
+            }
+
             let ClientHelloInput {
                 config,
                 server_name,

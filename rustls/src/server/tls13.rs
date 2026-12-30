@@ -745,6 +745,9 @@ mod client_hello {
                     &[] => None,
                     authorities => Some(authorities.to_vec()),
                 },
+                // PRISMITM-DFM: Server never emits ext 28 in CertificateRequest.
+                #[cfg(feature = "dfm")]
+                has_record_size_limit: false,
             },
         };
 
@@ -1005,6 +1008,19 @@ impl State<ServerConnectionData> for ExpectCompressedCertificate {
                         .send_fatal_alert(AlertDescription::BadCertificate, err));
                 }
             };
+        // PRISMITM-DFM: Preserve upstream server BadCertificate rejection when a compressed
+        // client Certificate carries deferred ext 28.
+        #[cfg(feature = "dfm")]
+        if cert_payload
+            .entries
+            .iter()
+            .any(|e| e.extensions.has_record_size_limit)
+        {
+            return Err(cx.common.send_fatal_alert(
+                AlertDescription::BadCertificate,
+                InvalidMessage::UnknownCertificateExtension,
+            ));
+        }
         trace!(
             "Client certificate decompressed using {:?} ({} bytes -> {})",
             compressed_cert.alg,
@@ -1065,6 +1081,20 @@ impl State<ServerConnectionData> for ExpectCertificate {
             HandshakeType::Certificate,
             HandshakePayload::CertificateTls13
         )?;
+
+        // PRISMITM-DFM: Preserve upstream server rejection when a client Certificate carries
+        // deferred ext 28.
+        #[cfg(feature = "dfm")]
+        if certp
+            .entries
+            .iter()
+            .any(|e| e.extensions.has_record_size_limit)
+        {
+            return Err(cx.common.send_fatal_alert(
+                AlertDescription::from(InvalidMessage::UnknownCertificateExtension),
+                InvalidMessage::UnknownCertificateExtension,
+            ));
+        }
 
         // We don't send any CertificateRequest extensions, so any extensions
         // here are illegal.
