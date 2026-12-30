@@ -9,11 +9,12 @@ use core::fmt;
 use pki_types::ServerName;
 
 use super::profile::{
-    DfmCipherSuiteEntry, DfmEchGreaseSpec, DfmError, DfmExtensionTemplate, DfmKeyShareEntry,
-    DfmNamedGroupEntry, DfmProfile, DfmSignatureSchemeEntry, DfmVersionEntry, GREASE_VALUES,
-    MAX_ECH_GREASE_ENC_LEN, MAX_ECH_GREASE_PAYLOAD_LEN, MAX_GREASE_EXTENSION_PAYLOAD_LEN,
-    MAX_RAW_EXTENSION_LEN, is_advertise_only_cipher_suite, is_advertise_only_named_group,
-    is_advertise_only_signature_scheme, is_disallowed_raw_extension, is_grease,
+    DfmAlpsSpec, DfmCipherSuiteEntry, DfmEchGreaseSpec, DfmError, DfmExtensionTemplate,
+    DfmKeyShareEntry, DfmNamedGroupEntry, DfmProfile, DfmSignatureSchemeEntry, DfmVersionEntry,
+    GREASE_VALUES, MAX_ECH_GREASE_ENC_LEN, MAX_ECH_GREASE_PAYLOAD_LEN,
+    MAX_GREASE_EXTENSION_PAYLOAD_LEN, MAX_RAW_EXTENSION_LEN, is_advertise_only_cipher_suite,
+    is_advertise_only_named_group, is_advertise_only_signature_scheme, is_disallowed_raw_extension,
+    is_grease,
 };
 use crate::client::ClientConfig;
 use crate::common_state::{KxState, Protocol};
@@ -378,7 +379,7 @@ pub(crate) fn validate_profile(
     let mut sigalgs_entry: Option<&[DfmSignatureSchemeEntry]> = None;
     let mut key_shares_entry: Option<&[DfmKeyShareEntry]> = None;
     let mut cert_comp_entry: Option<&[CertificateCompressionAlgorithm]> = None;
-    let mut alps_entry: Option<&super::profile::DfmAlpsSpec> = None;
+    let mut alps_entry: Option<&DfmAlpsSpec> = None;
 
     for ext in &profile.extensions {
         match ext {
@@ -910,11 +911,7 @@ pub(crate) fn validate_profile(
     let offered_alps = alps_entry
         .filter(|_| versions.tls13)
         .map(|spec| DfmOfferedAlps {
-            codepoint: if spec.use_new_codepoint {
-                17613u16
-            } else {
-                17513u16
-            },
+            codepoint: alps_wire_codepoint(spec),
             protocols: spec.protocols.clone(),
         });
 
@@ -1296,11 +1293,7 @@ pub(crate) fn build_client_hello(
                 sent_extensions.push(ExtensionType::KeyShare);
             }
             DfmExtensionTemplate::Alps(spec) => {
-                let typ = if spec.use_new_codepoint {
-                    17613u16
-                } else {
-                    17513u16
-                };
+                let typ = alps_wire_codepoint(spec);
                 let mut list_bytes = Vec::new();
                 for proto in &spec.protocols {
                     (proto.len() as u8).encode(&mut list_bytes);
@@ -1438,6 +1431,20 @@ pub(crate) fn build_client_hello(
     })
 }
 
+/// Wire extension type IDs for ALPS (old `17513` vs new `17613`).
+const ALPS_OLD_CODEPOINT: u16 = 17513;
+const ALPS_NEW_CODEPOINT: u16 = 17613;
+
+/// Single source of truth mapping [`DfmAlpsSpec`] to its TLS wire extension ID.
+#[inline]
+const fn alps_wire_codepoint(spec: &DfmAlpsSpec) -> u16 {
+    if spec.use_new_codepoint {
+        ALPS_NEW_CODEPOINT
+    } else {
+        ALPS_OLD_CODEPOINT
+    }
+}
+
 fn static_extension_id(ext: &DfmExtensionTemplate) -> u16 {
     match ext {
         DfmExtensionTemplate::ServerName => u16::from(ExtensionType::ServerName),
@@ -1464,13 +1471,7 @@ fn static_extension_id(ext: &DfmExtensionTemplate) -> u16 {
             u16::from(ExtensionType::PSKKeyExchangeModes)
         }
         DfmExtensionTemplate::KeyShare(_) => u16::from(ExtensionType::KeyShare),
-        DfmExtensionTemplate::Alps(spec) => {
-            if spec.use_new_codepoint {
-                17613
-            } else {
-                17513
-            }
-        }
+        DfmExtensionTemplate::Alps(spec) => alps_wire_codepoint(spec),
         DfmExtensionTemplate::EchGrease(_) => u16::from(ExtensionType::EncryptedClientHello),
         DfmExtensionTemplate::RenegotiationInfo => u16::from(ExtensionType::RenegotiationInfo),
         DfmExtensionTemplate::Raw(raw) => raw.typ,
