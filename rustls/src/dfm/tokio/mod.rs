@@ -1,5 +1,5 @@
-//! Asynchronous TLS/SSL streams for Tokio using this crate's [`ClientConfig`],
-//! [`ServerConfig`], and [`CryptoProvider`](crate::crypto::CryptoProvider).
+//! Asynchronous TLS/SSL streams for Tokio using this crate's [`ClientConfig`](crate::ClientConfig),
+//! [`ServerConfig`](crate::ServerConfig), and [`CryptoProvider`](crate::crypto::CryptoProvider).
 //!
 //! Adapted from upstream `tokio-rustls` `0.26.5`:
 //! - Upstream repository: <https://github.com/rustls/tokio-rustls>
