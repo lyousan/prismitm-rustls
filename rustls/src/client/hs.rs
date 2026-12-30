@@ -1238,6 +1238,31 @@ impl ExpectServerHelloOrHelloRetryRequest {
 
         cx.common.check_aligned_handshake()?;
 
+        // PRISMITM-DFM: Reject misplaced RFC 8449 ext 28 in HelloRetryRequest.
+        // When DFM offered record_size_limit in CH1, RFC 8449 §7 + RFC 8446 §4.2 requires fatal
+        // illegal_parameter; otherwise preserve upstream UnknownHelloRetryRequestExtension.
+        #[cfg(feature = "dfm")]
+        if hrr.has_record_size_limit {
+            if cx
+                .data
+                .dfm_offered
+                .as_ref()
+                .and_then(|dfm| dfm.offered_record_size_limit)
+                .is_some()
+            {
+                return Err(cx.common.send_fatal_alert(
+                    AlertDescription::IllegalParameter,
+                    crate::dfm::DfmError::MisplacedRecordSizeLimit(
+                        HandshakeType::HelloRetryRequest,
+                    ),
+                ));
+            }
+            return Err(cx.common.send_fatal_alert(
+                AlertDescription::UnsupportedExtension,
+                crate::error::InvalidMessage::UnknownHelloRetryRequestExtension,
+            ));
+        }
+
         // PRISMITM-DFM: Strict RFC 8446 §4.2.8/4.4.1 HRR handling for DfmProfile
         // (reject offered groups even with cookie, enforce CH1 offered TLS 1.3 suite
         // and active groups, distinguish advertise-only suite for B-05, preserve all

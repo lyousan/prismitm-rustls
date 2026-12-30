@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::enums::{
-    CertificateCompressionAlgorithm, CipherSuite, ProtocolVersion, SignatureScheme,
+    CertificateCompressionAlgorithm, CipherSuite, HandshakeType, ProtocolVersion, SignatureScheme,
 };
 use crate::msgs::enums::{ECPointFormat, ExtensionType, NamedGroup, PskKeyExchangeMode};
 
@@ -420,6 +420,8 @@ pub enum DfmError {
     ServerHelloSessionIdMismatch,
     /// Peer echoed an invalid RFC 8449 `record_size_limit` value (`< 64`).
     InvalidRecordSizeLimit(u16),
+    /// Peer sent RFC 8449 `record_size_limit` (ext 28) in a disallowed TLS 1.3 handshake message.
+    MisplacedRecordSizeLimit(HandshakeType),
 }
 
 impl fmt::Display for DfmError {
@@ -471,6 +473,12 @@ impl fmt::Display for DfmError {
                 write!(
                     f,
                     "peer sent invalid RFC 8449 record_size_limit {limit} (< 64)"
+                )
+            }
+            Self::MisplacedRecordSizeLimit(handshake_type) => {
+                write!(
+                    f,
+                    "peer sent misplaced RFC 8449 record_size_limit in {handshake_type:?}"
                 )
             }
         }

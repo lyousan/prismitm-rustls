@@ -363,6 +363,16 @@ fn validate_server_hello(
     // PRISMITM-DFM: Scope unknown_extensions rejection strictly to active DfmProfile connections (R10).
     dfm_active: bool,
 ) -> Result<(), Error> {
+    // PRISMITM-DFM: RFC 8449 §7 + RFC 8446 §4.2 / RFC 9846 §4.3 — when the client offered
+    // record_size_limit in CH, a misplaced ext 28 in TLS 1.3 ServerHello must abort with fatal
+    // illegal_parameter (unsolicited ext 28 was already rejected as unsupported_extension).
+    if dfm_active && server_hello.record_size_limit.is_some() {
+        return Err(common.send_fatal_alert(
+            AlertDescription::IllegalParameter,
+            PeerMisbehaved::UnexpectedCleartextExtension,
+        ));
+    }
+
     // PRISMITM-DFM: Reject unknown extensions in TLS 1.3 ServerHello only when DfmProfile is active
     // so non-DFM (feature disabled or dfm_profile = None) behavior stays identical to upstream rustls (R10).
     if !server_hello.only_contains(ALLOWED_PLAINTEXT_EXTS)
@@ -1081,6 +1091,16 @@ impl State<ClientConnectionData> for ExpectCertificateRequest {
             ));
         }
 
+        // PRISMITM-DFM: RFC 8449 §7 + RFC 8446 §4.2 / RFC 9846 §4.3 — ext 28 is disallowed in
+        // TLS 1.3 CertificateRequest; abort with fatal illegal_parameter when DFM is active.
+        #[cfg(feature = "dfm")]
+        if self.config.dfm_profile.is_some() && certreq.extensions.has_record_size_limit {
+            return Err(cx.common.send_fatal_alert(
+                AlertDescription::IllegalParameter,
+                crate::dfm::DfmError::MisplacedRecordSizeLimit(HandshakeType::CertificateRequest),
+            ));
+        }
+
         let compat_sigschemes = certreq
             .extensions
             .signature_algorithms
@@ -1264,6 +1284,20 @@ impl State<ClientConnectionData> for ExpectCompressedCertificate {
                     .send_fatal_alert(AlertDescription::BadCertificate, err));
             }
         };
+        // PRISMITM-DFM: Preserve upstream BadCertificate alert for non-DFM compressed certificates
+        // containing ext 28 (deferred in CertificateExtensions::read for DFM illegal_parameter).
+        #[cfg(feature = "dfm")]
+        if !dfm_active
+            && cert_payload
+                .entries
+                .iter()
+                .any(|entry| entry.extensions.has_record_size_limit)
+        {
+            return Err(cx.common.send_fatal_alert(
+                AlertDescription::BadCertificate,
+                InvalidMessage::UnknownCertificateExtension,
+            ));
+        }
         trace!(
             "Server certificate decompressed using {:?} ({} bytes -> {})",
             compressed_cert.alg,
@@ -1336,6 +1370,27 @@ impl State<ClientConnectionData> for ExpectCertificate {
             return Err(cx.common.send_fatal_alert(
                 AlertDescription::DecodeError,
                 InvalidMessage::InvalidCertRequest,
+            ));
+        }
+
+        // PRISMITM-DFM: RFC 8449 §7 + RFC 8446 §4.2 / RFC 9846 §4.3 — ext 28 is disallowed in
+        // TLS 1.3 Certificate entries; DFM clients abort with fatal illegal_parameter while
+        // non-DFM connections preserve upstream UnknownCertificateExtension.
+        #[cfg(feature = "dfm")]
+        if cert_chain
+            .entries
+            .iter()
+            .any(|entry| entry.extensions.has_record_size_limit)
+        {
+            if self.config.dfm_profile.is_some() {
+                return Err(cx.common.send_fatal_alert(
+                    AlertDescription::IllegalParameter,
+                    crate::dfm::DfmError::MisplacedRecordSizeLimit(HandshakeType::Certificate),
+                ));
+            }
+            return Err(cx.common.send_fatal_alert(
+                AlertDescription::from(InvalidMessage::UnknownCertificateExtension),
+                InvalidMessage::UnknownCertificateExtension,
             ));
         }
 
@@ -1794,9 +1849,16 @@ impl ExpectTraffic {
         cx: &mut ClientContext<'_>,
         nst: &NewSessionTicketPayloadTls13,
     ) -> Result<(), Error> {
-        // PRISMITM-DFM: Never cache TLS 1.3 resumption tickets when DfmProfile is active.
+        // PRISMITM-DFM: Reject misplaced RFC 8449 ext 28 in TLS 1.3 NewSessionTicket before
+        // dropping tickets when DfmProfile is active (RFC 8449 §7, RFC 8446 §4.2 / RFC 9846 §4.3).
         #[cfg(feature = "dfm")]
         if cx.data.dfm_offered.is_some() {
+            if nst.extensions.has_record_size_limit {
+                return Err(cx.common.send_fatal_alert(
+                    AlertDescription::IllegalParameter,
+                    crate::dfm::DfmError::MisplacedRecordSizeLimit(HandshakeType::NewSessionTicket),
+                ));
+            }
             return Ok(());
         }
 

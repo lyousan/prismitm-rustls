@@ -761,6 +761,9 @@ fn sample_hello_retry_request() -> HelloRetryRequest {
             supported_versions: Some(ProtocolVersion::TLSv1_2),
             encrypted_client_hello: Some(Payload::new(vec![1, 2, 3])),
             order: None,
+            // PRISMITM-DFM: Initialize DFM misplaced-RSL marker in test fixture.
+            #[cfg(feature = "dfm")]
+            has_record_size_limit: false,
         },
     }
 }
@@ -964,6 +967,9 @@ fn sample_certificate_payload_tls13() -> CertificatePayloadTls13<'static> {
                 status: Some(CertificateStatus {
                     ocsp_response: PayloadU24(Payload::new(vec![1, 2, 3])),
                 }),
+                // PRISMITM-DFM: Initialize DFM misplaced-RSL marker in test fixture.
+                #[cfg(feature = "dfm")]
+                has_record_size_limit: false,
             },
         }],
     }
@@ -1020,6 +1026,9 @@ fn sample_certificate_request_payload_tls13() -> CertificateRequestPayloadTls13 
             signature_algorithms: Some(vec![SignatureScheme::ECDSA_NISTP256_SHA256]),
             authority_names: Some(vec![DistinguishedName::from(vec![1, 2, 3])]),
             certificate_compression_algorithms: Some(vec![CertificateCompressionAlgorithm::Zlib]),
+            // PRISMITM-DFM: Initialize DFM misplaced-RSL marker in test fixture.
+            #[cfg(feature = "dfm")]
+            has_record_size_limit: false,
         },
     }
 }
@@ -1039,6 +1048,9 @@ fn sample_new_session_ticket_payload_tls13() -> NewSessionTicketPayloadTls13 {
         ticket: Arc::new(PayloadU16::new(vec![4, 5, 6])),
         extensions: NewSessionTicketExtensions {
             max_early_data_size: Some(1234),
+            // PRISMITM-DFM: Initialize DFM misplaced-RSL marker in test fixture.
+            #[cfg(feature = "dfm")]
+            has_record_size_limit: false,
         },
     }
 }

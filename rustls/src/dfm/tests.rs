@@ -9600,7 +9600,7 @@ mod l1_tests {
             );
         }
 
-        // 4. Misplaced TLS 1.3 ServerHello echoing ext 28 (even when offered in CH) -> UnexpectedCleartextExtension!
+        // 4. Misplaced TLS 1.3 ServerHello echoing ext 28 when offered in CH -> UnexpectedCleartextExtension + fatal illegal_parameter!
         {
             let (mut c13, _) = make_tls13_client(true);
             let mut ch_wire = Vec::new();
@@ -9626,7 +9626,7 @@ mod l1_tests {
             c13.write_tls(&mut alert_wire).unwrap();
             assert_eq!(
                 extract_plaintext_fatal_alert(&alert_wire),
-                Some(crate::AlertDescription::UnsupportedExtension)
+                Some(crate::AlertDescription::IllegalParameter)
             );
         }
 
@@ -9669,6 +9669,14 @@ mod l1_tests {
                 Err(Error::PeerMisbehaved(
                     PeerMisbehaved::UnsolicitedServerHelloExtension
                 ))
+            );
+            let mut alert_wire = Vec::new();
+            c13_sh
+                .write_tls(&mut alert_wire)
+                .unwrap();
+            assert_eq!(
+                extract_plaintext_fatal_alert(&alert_wire),
+                Some(crate::AlertDescription::UnsupportedExtension)
             );
 
             // TLS 1.2 SH
@@ -10080,5 +10088,492 @@ mod l1_tests {
                 &[2u8, u8::from(crate::AlertDescription::RecordOverflow)]
             );
         }
+    }
+
+    fn make_rsl_tls13_test_client(
+        dfm: bool,
+        offer_rsl: bool,
+    ) -> (ClientConnection, Arc<CaptureKeyLog>) {
+        let key_log = Arc::new(CaptureKeyLog::default());
+        let mut cfg = ClientConfig::builder_with_provider(default_provider().into())
+            .with_protocol_versions(&[&version::TLS13])
+            .unwrap()
+            .with_root_certificates(ecdsa_p256_roots())
+            .with_no_client_auth();
+        cfg.key_log = key_log.clone();
+        if dfm {
+            let mut p = minimal_tls13_dfm_profile();
+            if offer_rsl {
+                p.extensions
+                    .push(DfmExtensionTemplate::RecordSizeLimit(4096));
+            }
+            cfg.dfm_profile = Some(Arc::new(p));
+        }
+        (
+            ClientConnection::new(Arc::new(cfg), ServerName::try_from("localhost").unwrap())
+                .unwrap(),
+            key_log,
+        )
+    }
+
+    fn drive_rsl_sh_and_ee(
+        client: &mut ClientConnection,
+        key_log: &CaptureKeyLog,
+        ee_exts: &[(u16, &[u8])],
+    ) -> (Vec<u8>, u64) {
+        let mut ch_wire = Vec::new();
+        client.write_tls(&mut ch_wire).unwrap();
+        let ch = parse_raw_client_hello(&ch_wire);
+        let sh = Message {
+            version: ProtocolVersion::TLSv1_2,
+            payload: MessagePayload::handshake(HandshakeMessagePayload(
+                HandshakePayload::ServerHello(ServerHelloPayload {
+                    random: Random([0x63; 32]),
+                    compression_method: Compression::Null,
+                    cipher_suite: CipherSuite::TLS13_AES_128_GCM_SHA256,
+                    legacy_version: ProtocolVersion::TLSv1_2,
+                    session_id: SessionId::read_bytes(&{
+                        let mut v = vec![ch.session_id.len() as u8];
+                        v.extend_from_slice(&ch.session_id);
+                        v
+                    })
+                    .unwrap(),
+                    extensions: Box::new(ServerExtensions {
+                        selected_version: Some(ProtocolVersion::TLSv1_3),
+                        key_share: Some(KeyShareEntry::new(NamedGroup::X25519, &[0x55; 32][..])),
+                        ..ServerExtensions::default()
+                    }),
+                }),
+            )),
+        };
+        let sh_wire = sh.into_wire_bytes();
+        client
+            .read_tls(&mut sh_wire.as_slice())
+            .unwrap();
+        client.process_new_packets().unwrap();
+
+        let srv_hs_secret = key_log
+            .server_hs_secret
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap();
+        let ee_hs = encode_raw_ee_hs(ee_exts);
+        let rec = tls13_encrypt_record_with_padding(&srv_hs_secret, 0, 0x16, &ee_hs, 0);
+        client
+            .read_tls(&mut rec.as_slice())
+            .unwrap();
+        client.process_new_packets().unwrap();
+        (srv_hs_secret, 1)
+    }
+
+    #[test]
+    fn rsl_misplaced_ext28_in_certificate_request() {
+        let encode_cr_with_extra_ext = |extra_ext: Option<(u16, &[u8])>| -> Vec<u8> {
+            let mut cr_body = vec![0u8]; // empty context
+            let mut cr_exts = Vec::new();
+            u16::from(ExtensionType::SignatureAlgorithms).encode(&mut cr_exts);
+            4u16.encode(&mut cr_exts);
+            2u16.encode(&mut cr_exts);
+            SignatureScheme::ECDSA_NISTP256_SHA256.encode(&mut cr_exts);
+            if let Some((typ, val)) = extra_ext {
+                typ.encode(&mut cr_exts);
+                (val.len() as u16).encode(&mut cr_exts);
+                cr_exts.extend_from_slice(val);
+            }
+            (cr_exts.len() as u16).encode(&mut cr_body);
+            cr_body.extend_from_slice(&cr_exts);
+            wrap_hs_msg(0x0d, &cr_body)
+        };
+
+        let rsl_512 = 512u16.to_be_bytes();
+        let (mut client, kl) = make_rsl_tls13_test_client(true, true);
+        let (srv_hs, seq) = drive_rsl_sh_and_ee(&mut client, &kl, &[(28, &rsl_512[..])]);
+        let cr_hs = encode_cr_with_extra_ext(Some((28, &rsl_512[..])));
+        let rec = tls13_encrypt_record_with_padding(&srv_hs, seq, 0x16, &cr_hs, 0);
+        client
+            .read_tls(&mut rec.as_slice())
+            .unwrap();
+        let res = client.process_new_packets();
+        assert_eq!(
+            res,
+            Err(Error::Dfm(DfmError::MisplacedRecordSizeLimit(
+                crate::HandshakeType::CertificateRequest
+            )))
+        );
+        let mut alert_wire = Vec::new();
+        client
+            .write_tls(&mut alert_wire)
+            .unwrap();
+        let cli_hs = kl
+            .client_hs_secret
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap();
+        assert_eq!(
+            extract_tls13_fatal_alert(&alert_wire, &cli_hs, 0),
+            Some(crate::AlertDescription::IllegalParameter)
+        );
+
+        // Truly unknown extension 0x9999 in DFM CR must still be ignored.
+        let (mut c_unk, kl_unk) = make_rsl_tls13_test_client(true, true);
+        let (srv_hs_unk, seq_unk) = drive_rsl_sh_and_ee(&mut c_unk, &kl_unk, &[(28, &rsl_512[..])]);
+        let cr_unk = encode_cr_with_extra_ext(Some((0x9999, &[0x01, 0x02])));
+        let rec_unk = tls13_encrypt_record_with_padding(&srv_hs_unk, seq_unk, 0x16, &cr_unk, 0);
+        c_unk
+            .read_tls(&mut rec_unk.as_slice())
+            .unwrap();
+        c_unk
+            .process_new_packets()
+            .expect("unknown extension 0x9999 in DFM CR must stay ignored");
+
+        // Non-DFM client receiving CR with ext 28 preserves upstream ignore behavior.
+        let (mut c_non, kl_non) = make_rsl_tls13_test_client(false, false);
+        let (srv_hs_non, seq_non) = drive_rsl_sh_and_ee(&mut c_non, &kl_non, &[]);
+        let rec_non = tls13_encrypt_record_with_padding(&srv_hs_non, seq_non, 0x16, &cr_hs, 0);
+        c_non
+            .read_tls(&mut rec_non.as_slice())
+            .unwrap();
+        c_non
+            .process_new_packets()
+            .expect("non-DFM CR with ext 28 must preserve upstream behavior");
+    }
+
+    #[test]
+    fn rsl_misplaced_ext28_in_new_session_ticket() {
+        let encode_nst_with_extra_ext = |extra_ext: Option<(u16, &[u8])>| -> Vec<u8> {
+            let mut body = Vec::new();
+            3600u32.encode(&mut body); // lifetime
+            0x11223344u32.encode(&mut body); // age_add
+            1u8.encode(&mut body); // nonce len
+            body.push(0x01); // nonce
+            4u16.encode(&mut body); // ticket len (non-empty)
+            body.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd]);
+            let mut exts = Vec::new();
+            if let Some((typ, val)) = extra_ext {
+                typ.encode(&mut exts);
+                (val.len() as u16).encode(&mut exts);
+                exts.extend_from_slice(val);
+            }
+            (exts.len() as u16).encode(&mut body);
+            body.extend_from_slice(&exts);
+            wrap_hs_msg(0x04, &body)
+        };
+
+        let rsl_512 = 512u16.to_be_bytes();
+        let (mut client, kl) = make_rsl_tls13_test_client(true, true);
+        drive_synthetic_tls13_flight_to_finished(
+            &mut client,
+            &kl,
+            &[(28, &rsl_512[..])],
+            SyntheticCertFlight::Plain,
+        )
+        .unwrap();
+        let mut cli_fin = Vec::new();
+        client.write_tls(&mut cli_fin).unwrap();
+
+        let srv_app = kl
+            .server_app_secret
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap();
+        let cli_app = kl
+            .client_app_secret
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap();
+        let nst_hs = encode_nst_with_extra_ext(Some((28, &rsl_512[..])));
+        let rec = tls13_encrypt_record_with_padding(&srv_app, 0, 0x16, &nst_hs, 0);
+        client
+            .read_tls(&mut rec.as_slice())
+            .unwrap();
+        let res = client.process_new_packets();
+        assert_eq!(
+            res,
+            Err(Error::Dfm(DfmError::MisplacedRecordSizeLimit(
+                crate::HandshakeType::NewSessionTicket
+            )))
+        );
+        let mut alert_wire = Vec::new();
+        client
+            .write_tls(&mut alert_wire)
+            .unwrap();
+        assert_eq!(
+            extract_tls13_fatal_alert(&alert_wire, &cli_app, 0),
+            Some(crate::AlertDescription::IllegalParameter)
+        );
+
+        // Truly unknown extension 0x9999 in DFM NST must still be ignored.
+        let (mut c_unk, kl_unk) = make_rsl_tls13_test_client(true, true);
+        drive_synthetic_tls13_flight_to_finished(
+            &mut c_unk,
+            &kl_unk,
+            &[(28, &rsl_512[..])],
+            SyntheticCertFlight::Plain,
+        )
+        .unwrap();
+        let mut fin_unk = Vec::new();
+        c_unk.write_tls(&mut fin_unk).unwrap();
+        let srv_app_unk = kl_unk
+            .server_app_secret
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap();
+        let nst_unk = encode_nst_with_extra_ext(Some((0x9999, &[0x01, 0x02])));
+        let rec_unk = tls13_encrypt_record_with_padding(&srv_app_unk, 0, 0x16, &nst_unk, 0);
+        c_unk
+            .read_tls(&mut rec_unk.as_slice())
+            .unwrap();
+        c_unk
+            .process_new_packets()
+            .expect("unknown extension 0x9999 in DFM NST must stay ignored");
+
+        // Non-DFM client receiving NST with ext 28 preserves upstream ignore behavior.
+        let (mut c_non, kl_non) = make_rsl_tls13_test_client(false, false);
+        drive_synthetic_tls13_flight_to_finished(
+            &mut c_non,
+            &kl_non,
+            &[],
+            SyntheticCertFlight::Plain,
+        )
+        .unwrap();
+        let mut fin_non = Vec::new();
+        c_non.write_tls(&mut fin_non).unwrap();
+        let srv_app_non = kl_non
+            .server_app_secret
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap();
+        let rec_non = tls13_encrypt_record_with_padding(&srv_app_non, 0, 0x16, &nst_hs, 0);
+        c_non
+            .read_tls(&mut rec_non.as_slice())
+            .unwrap();
+        c_non
+            .process_new_packets()
+            .expect("non-DFM NST with ext 28 must preserve upstream behavior");
+    }
+
+    #[test]
+    fn rsl_misplaced_ext28_in_hello_retry_request() {
+        let encode_raw_hrr_with_extra_ext =
+            |session_id: &[u8], extra_ext: (u16, &[u8])| -> Vec<u8> {
+                let mut exts = Vec::new();
+                // supported_versions = TLS 1.3
+                u16::from(ExtensionType::SupportedVersions).encode(&mut exts);
+                2u16.encode(&mut exts);
+                ProtocolVersion::TLSv1_3.encode(&mut exts);
+                // cookie = [0x01, 0x02]
+                u16::from(ExtensionType::Cookie).encode(&mut exts);
+                4u16.encode(&mut exts);
+                2u16.encode(&mut exts);
+                exts.extend_from_slice(&[0x01, 0x02]);
+                // extra extension
+                extra_ext.0.encode(&mut exts);
+                (extra_ext.1.len() as u16).encode(&mut exts);
+                exts.extend_from_slice(extra_ext.1);
+
+                let mut body = Vec::new();
+                ProtocolVersion::TLSv1_2.encode(&mut body);
+                body.extend_from_slice(&[
+                    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e,
+                    0x65, 0xb8, 0x91, 0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e,
+                    0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+                ]);
+                (session_id.len() as u8).encode(&mut body);
+                body.extend_from_slice(session_id);
+                CipherSuite::TLS13_AES_128_GCM_SHA256.encode(&mut body);
+                0u8.encode(&mut body);
+                (exts.len() as u16).encode(&mut body);
+                body.extend_from_slice(&exts);
+
+                let hs = wrap_hs_msg(0x02, &body);
+                let mut rec = vec![0x16u8];
+                ProtocolVersion::TLSv1_2.encode(&mut rec);
+                (hs.len() as u16).encode(&mut rec);
+                rec.extend_from_slice(&hs);
+                rec
+            };
+
+        let rsl_512 = 512u16.to_be_bytes();
+
+        // Offered RSL in DFM HRR -> fatal illegal_parameter
+        let (mut c_off, _) = make_rsl_tls13_test_client(true, true);
+        let mut ch_wire = Vec::new();
+        c_off.write_tls(&mut ch_wire).unwrap();
+        let ch = parse_raw_client_hello(&ch_wire);
+        let hrr_rsl = encode_raw_hrr_with_extra_ext(&ch.session_id, (28, &rsl_512[..]));
+        c_off
+            .read_tls(&mut hrr_rsl.as_slice())
+            .unwrap();
+        assert_eq!(
+            c_off.process_new_packets(),
+            Err(Error::Dfm(DfmError::MisplacedRecordSizeLimit(
+                crate::HandshakeType::HelloRetryRequest
+            )))
+        );
+        let mut alert_wire = Vec::new();
+        c_off
+            .write_tls(&mut alert_wire)
+            .unwrap();
+        assert_eq!(
+            extract_plaintext_fatal_alert(&alert_wire),
+            Some(crate::AlertDescription::IllegalParameter)
+        );
+
+        // Unoffered RSL in DFM HRR -> UnknownHelloRetryRequestExtension + unsupported_extension
+        let (mut c_unoff, _) = make_rsl_tls13_test_client(true, false);
+        let mut ch_unoff = Vec::new();
+        c_unoff
+            .write_tls(&mut ch_unoff)
+            .unwrap();
+        let ch_u = parse_raw_client_hello(&ch_unoff);
+        let hrr_u = encode_raw_hrr_with_extra_ext(&ch_u.session_id, (28, &rsl_512[..]));
+        c_unoff
+            .read_tls(&mut hrr_u.as_slice())
+            .unwrap();
+        assert_eq!(
+            c_unoff.process_new_packets(),
+            Err(Error::InvalidMessage(
+                crate::InvalidMessage::UnknownHelloRetryRequestExtension
+            ))
+        );
+        let mut alert_u = Vec::new();
+        c_unoff.write_tls(&mut alert_u).unwrap();
+        assert_eq!(
+            extract_plaintext_fatal_alert(&alert_u),
+            Some(crate::AlertDescription::UnsupportedExtension)
+        );
+
+        // Truly unknown ext 0x9999 in DFM HRR -> UnknownHelloRetryRequestExtension + unsupported_extension
+        let (mut c_unk, _) = make_rsl_tls13_test_client(true, true);
+        let mut ch_unk = Vec::new();
+        c_unk.write_tls(&mut ch_unk).unwrap();
+        let ch_k = parse_raw_client_hello(&ch_unk);
+        let hrr_k = encode_raw_hrr_with_extra_ext(&ch_k.session_id, (0x9999, &[0x01, 0x02]));
+        c_unk
+            .read_tls(&mut hrr_k.as_slice())
+            .unwrap();
+        assert_eq!(
+            c_unk.process_new_packets(),
+            Err(Error::InvalidMessage(
+                crate::InvalidMessage::UnknownHelloRetryRequestExtension
+            ))
+        );
+        let mut alert_k = Vec::new();
+        c_unk.write_tls(&mut alert_k).unwrap();
+        assert_eq!(
+            extract_plaintext_fatal_alert(&alert_k),
+            Some(crate::AlertDescription::UnsupportedExtension)
+        );
+    }
+
+    #[test]
+    fn rsl_misplaced_ext28_in_certificate() {
+        let encode_cert_with_entry_ext = |ext_id: u16, ext_val: &[u8]| -> Vec<u8> {
+            let (certs, _) = ecdsa_p256_server_cert_and_key();
+            let cert_der = certs[0].as_ref();
+            let mut ext_bytes = Vec::new();
+            ext_id.encode(&mut ext_bytes);
+            (ext_val.len() as u16).encode(&mut ext_bytes);
+            ext_bytes.extend_from_slice(ext_val);
+
+            let mut entry = Vec::new();
+            crate::msgs::codec::u24(cert_der.len() as u32).encode(&mut entry);
+            entry.extend_from_slice(cert_der);
+            (ext_bytes.len() as u16).encode(&mut entry);
+            entry.extend_from_slice(&ext_bytes);
+
+            let mut body = vec![0u8]; // empty context
+            crate::msgs::codec::u24(entry.len() as u32).encode(&mut body);
+            body.extend_from_slice(&entry);
+            wrap_hs_msg(0x0b, &body)
+        };
+
+        let rsl_512 = 512u16.to_be_bytes();
+        let (mut c_dfm, kl) = make_rsl_tls13_test_client(true, true);
+        let (srv_hs, seq) = drive_rsl_sh_and_ee(&mut c_dfm, &kl, &[(28, &rsl_512[..])]);
+        let cert_rsl = encode_cert_with_entry_ext(28, &rsl_512[..]);
+        let rec = tls13_encrypt_record_with_padding(&srv_hs, seq, 0x16, &cert_rsl, 0);
+        c_dfm
+            .read_tls(&mut rec.as_slice())
+            .unwrap();
+        assert_eq!(
+            c_dfm.process_new_packets(),
+            Err(Error::Dfm(DfmError::MisplacedRecordSizeLimit(
+                crate::HandshakeType::Certificate
+            )))
+        );
+        let mut alert_wire = Vec::new();
+        c_dfm
+            .write_tls(&mut alert_wire)
+            .unwrap();
+        let cli_hs = kl
+            .client_hs_secret
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap();
+        assert_eq!(
+            extract_tls13_fatal_alert(&alert_wire, &cli_hs, 0),
+            Some(crate::AlertDescription::IllegalParameter)
+        );
+
+        // Truly unknown ext 0x9999 in DFM Certificate -> UnknownCertificateExtension + decode_error
+        let (mut c_unk, kl_unk) = make_rsl_tls13_test_client(true, true);
+        let (srv_hs_u, seq_u) = drive_rsl_sh_and_ee(&mut c_unk, &kl_unk, &[(28, &rsl_512[..])]);
+        let cert_unk = encode_cert_with_entry_ext(0x9999, &[0x01, 0x02]);
+        let rec_u = tls13_encrypt_record_with_padding(&srv_hs_u, seq_u, 0x16, &cert_unk, 0);
+        c_unk
+            .read_tls(&mut rec_u.as_slice())
+            .unwrap();
+        assert_eq!(
+            c_unk.process_new_packets(),
+            Err(Error::InvalidMessage(
+                crate::InvalidMessage::UnknownCertificateExtension
+            ))
+        );
+        let mut alert_u = Vec::new();
+        c_unk.write_tls(&mut alert_u).unwrap();
+        let cli_hs_u = kl_unk
+            .client_hs_secret
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap();
+        assert_eq!(
+            extract_tls13_fatal_alert(&alert_u, &cli_hs_u, 0),
+            Some(crate::AlertDescription::DecodeError)
+        );
+
+        // Non-DFM Certificate with ext 28 -> preserves UnknownCertificateExtension + decode_error
+        let (mut c_non, kl_non) = make_rsl_tls13_test_client(false, false);
+        let (srv_hs_n, seq_n) = drive_rsl_sh_and_ee(&mut c_non, &kl_non, &[]);
+        let rec_n = tls13_encrypt_record_with_padding(&srv_hs_n, seq_n, 0x16, &cert_rsl, 0);
+        c_non
+            .read_tls(&mut rec_n.as_slice())
+            .unwrap();
+        assert_eq!(
+            c_non.process_new_packets(),
+            Err(Error::InvalidMessage(
+                crate::InvalidMessage::UnknownCertificateExtension
+            ))
+        );
+        let mut alert_n = Vec::new();
+        c_non.write_tls(&mut alert_n).unwrap();
+        let cli_hs_n = kl_non
+            .client_hs_secret
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap();
+        assert_eq!(
+            extract_tls13_fatal_alert(&alert_n, &cli_hs_n, 0),
+            Some(crate::AlertDescription::DecodeError)
+        );
     }
 }
