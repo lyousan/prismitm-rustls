@@ -434,6 +434,9 @@ pub mod compress;
 mod conn;
 /// Crypto provider interface.
 pub mod crypto;
+// PRISMITM-DFM: Pure-Rust hybrid CryptoProvider and DFM extensions (ADR-0026).
+#[cfg(feature = "dfm")]
+pub mod dfm;
 mod error;
 mod hash_hs;
 #[cfg(any(feature = "std", feature = "hashbrown"))]

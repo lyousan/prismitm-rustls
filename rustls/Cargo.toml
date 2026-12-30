@@ -21,6 +21,8 @@ aws-lc-rs = ["aws_lc_rs"] # Alias because Cargo features commonly use `-`
 aws_lc_rs = ["dep:aws-lc-rs", "webpki/aws-lc-rs", "aws-lc-rs/aws-lc-sys", "aws-lc-rs/prebuilt-nasm"]
 brotli = ["dep:brotli", "dep:brotli-decompressor", "std"]
 custom-provider = []
+# PRISMITM-DFM: Pure-Rust hybrid CryptoProvider (ring + libcrux-ml-kem, zero aws-lc-rs / CMake).
+dfm = ["ring", "dep:libcrux-ml-kem"]
 fips = ["aws_lc_rs", "aws-lc-rs?/fips", "webpki/aws-lc-rs-fips"]
 logging = ["log"]
 prefer-post-quantum = ["aws_lc_rs"]
@@ -38,6 +40,8 @@ aws-lc-rs = { workspace = true, optional = true }
 brotli = { workspace = true, optional = true }
 brotli-decompressor = { workspace = true, optional = true }
 hashbrown = { workspace = true, optional = true }
+# PRISMITM-DFM: Pure-Rust ML-KEM-768 for X25519MLKEM768 hybrid key exchange.
+libcrux-ml-kem = { workspace = true, optional = true }
 log = { workspace = true, optional = true }
 # only required for no-std
 once_cell = { workspace = true }
