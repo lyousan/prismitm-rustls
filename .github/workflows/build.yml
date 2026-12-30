@@ -98,8 +98,9 @@ jobs:
         env:
           RUST_BACKTRACE: 1
 
+      # PRISMITM-DFM: Exclude `tokio` (which enables `std`) so the no-std check covers `dfm` without re-enabling `std`.
       - name: cargo build (debug; no-std)
-        run: cargo build --locked --lib -p rustls $(admin/all-features-except std,brotli,read_buf rustls)
+        run: cargo build --locked --lib -p rustls $(admin/all-features-except std,brotli,read_buf,tokio rustls)
 
       - name: cargo build (debug; rustls-provider-example)
         run: cargo build --locked -p rustls-provider-example
