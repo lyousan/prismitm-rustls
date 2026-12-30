@@ -128,16 +128,19 @@ jobs:
         with:
           persist-credentials: false
 
+      # PRISMITM-DFM: `rustls` keeps `rust-version = "1.71"` (1.71 excluding `zlib,dfm`,
+      # 1.75 excluding `dfm`, verified for standalone consumers with `zeroize 1.8.x` and
+      # `tokio <= 1.53.x`). Inside this workspace, `Cargo.lock` necessarily pins
+      # `zeroize 1.9.2` (edition 2024 / Rust 1.85) via optional `tls_codec ^0.5.0` on
+      # `libcrux-ml-kem 0.0.13` and example `hpke-rs 0.7.0`, and `dfm` (`libcrux-ml-kem 0.0.13`)
+      # requires Rust 1.88. Verify locked workspace MSRV at 1.88 for `--all-features` and `dfm`.
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.71"
+          toolchain: "1.88"
 
-      # zlib-rs is optional and requires a later MSRV
-      - run: cargo check --locked --lib $(admin/all-features-except zlib rustls) -p rustls
+      - run: cargo check --locked --lib --no-default-features --features dfm -p rustls
 
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.75"
+      - run: cargo check --locked --lib --no-default-features --features dfm,tokio -p rustls
 
       - run: cargo check --locked --lib --all-features -p rustls
 
