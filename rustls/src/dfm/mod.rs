@@ -4,6 +4,8 @@
 //! provide standardized `X25519MLKEM768` (`0x11ec`, wire order
 //! `ML-KEM-768 || X25519`) key exchange without `aws-lc-rs` or CMake.
 
+#[cfg(any(feature = "zlib", feature = "brotli"))]
+pub(crate) mod compress;
 pub(crate) mod engine;
 mod hybrid;
 mod mlkem;

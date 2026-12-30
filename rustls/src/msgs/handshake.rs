@@ -1742,6 +1742,10 @@ impl TlsListElement for CertificateDer<'_> {
 /// that is directly controllable by the peer.
 pub(crate) const CERTIFICATE_MAX_SIZE_LIMIT: usize = 0x1_0000;
 
+// PRISMITM-DFM: Bounded 100 KiB decompressed certificate-chain ceiling for DFM RFC 8879 (C-07).
+#[cfg(feature = "dfm")]
+pub(crate) const DFM_COMPRESSED_CERTIFICATE_MAX_SIZE_LIMIT: usize = 100 * 1024;
+
 extension_struct! {
     pub(crate) struct CertificateExtensions<'a> {
         ExtensionType::StatusRequest =>
@@ -1846,6 +1850,29 @@ impl<'a> Codec<'a> for CertificatePayloadTls13<'a> {
 }
 
 impl<'a> CertificatePayloadTls13<'a> {
+    // PRISMITM-DFM: Parse a decompressed TLS 1.3 Certificate payload under an explicit
+    // upper bound (100 KiB for DFM RFC 8879) and reject any trailing bytes.
+    #[cfg(feature = "dfm")]
+    pub(crate) fn read_bytes_with_limit(
+        bytes: &'a [u8],
+        max_list_len: usize,
+    ) -> Result<Self, InvalidMessage> {
+        let mut r = Reader::init(bytes);
+        let context = PayloadU8::read(&mut r)?;
+        let list_len = ListLength::U24 {
+            max: max_list_len,
+            error: InvalidMessage::CertificatePayloadTooLarge,
+        }
+        .read(&mut r)?;
+        let mut sub = r.sub(list_len)?;
+        let mut entries = Vec::new();
+        while sub.any_left() {
+            entries.push(CertificateEntry::read(&mut sub)?);
+        }
+        r.expect_empty("CertificatePayloadTls13")?;
+        Ok(Self { context, entries })
+    }
+
     pub(crate) fn new(
         certs: impl Iterator<Item = &'a CertificateDer<'a>>,
         ocsp_response: Option<&'a [u8]>,

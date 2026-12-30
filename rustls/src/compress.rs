@@ -125,9 +125,10 @@ pub struct CompressionFailed;
 
 #[cfg(feature = "zlib")]
 mod feat_zlib_rs {
-    use zlib_rs::{
-        DeflateConfig, InflateConfig, ReturnCode, compress_bound, compress_slice, decompress_slice,
-    };
+    // PRISMITM-DFM: Upstream `decompress_slice` is only used when `dfm` is disabled.
+    use zlib_rs::{DeflateConfig, ReturnCode, compress_bound, compress_slice};
+    #[cfg(not(feature = "dfm"))]
+    use zlib_rs::{InflateConfig, decompress_slice};
 
     use super::*;
 
@@ -139,10 +140,18 @@ mod feat_zlib_rs {
 
     impl CertDecompressor for ZlibRsDecompressor {
         fn decompress(&self, input: &[u8], output: &mut [u8]) -> Result<(), DecompressionFailed> {
-            let output_len = output.len();
-            match decompress_slice(output, input, InflateConfig::default()) {
-                (output_filled, ReturnCode::Ok) if output_filled.len() == output_len => Ok(()),
-                (_, _) => Err(DecompressionFailed),
+            // PRISMITM-DFM: Enforce strict zlib stream-end & 0 trailing input bytes when `dfm` is enabled.
+            #[cfg(feature = "dfm")]
+            {
+                crate::dfm::compress::decompress_zlib_strict(input, output)
+            }
+            #[cfg(not(feature = "dfm"))]
+            {
+                let output_len = output.len();
+                match decompress_slice(output, input, InflateConfig::default()) {
+                    (output_filled, ReturnCode::Ok) if output_filled.len() == output_len => Ok(()),
+                    (_, _) => Err(DecompressionFailed),
+                }
             }
         }
 
@@ -202,17 +211,25 @@ mod feat_brotli {
 
     impl CertDecompressor for BrotliDecompressor {
         fn decompress(&self, input: &[u8], output: &mut [u8]) -> Result<(), DecompressionFailed> {
-            let mut in_cursor = Cursor::new(input);
-            let mut out_cursor = Cursor::new(output);
-
-            brotli::BrotliDecompress(&mut in_cursor, &mut out_cursor)
-                .map_err(|_| DecompressionFailed)?;
-
-            if out_cursor.position() as usize != out_cursor.into_inner().len() {
-                return Err(DecompressionFailed);
+            // PRISMITM-DFM: Enforce 512 KiB working-memory budget & 0 trailing input bytes when `dfm` is enabled.
+            #[cfg(feature = "dfm")]
+            {
+                crate::dfm::compress::decompress_brotli_bounded(input, output)
             }
+            #[cfg(not(feature = "dfm"))]
+            {
+                let mut in_cursor = Cursor::new(input);
+                let mut out_cursor = Cursor::new(output);
 
-            Ok(())
+                brotli::BrotliDecompress(&mut in_cursor, &mut out_cursor)
+                    .map_err(|_| DecompressionFailed)?;
+
+                if out_cursor.position() as usize != out_cursor.into_inner().len() {
+                    return Err(DecompressionFailed);
+                }
+
+                Ok(())
+            }
         }
 
         fn algorithm(&self) -> CertificateCompressionAlgorithm {
