@@ -131,12 +131,30 @@ pub fn is_advertise_only_signature_scheme(scheme: SignatureScheme) -> bool {
     )
 }
 
-/// Returns `true` if extension type `typ` is blacklisted from
-/// [`DfmExtensionTemplate::Raw`] passthrough (GREASE, all known rustls
-/// [`ExtensionType`] variants including state/resumption/ECH extensions
-/// `35`/`41`/`42`/`65037`, and reserved/L2-managed extension IDs such as
-/// `28`, `34`, `17513`, `17613`).
+/// Returns `true` if extension type `typ` is disallowed for
+/// [`DfmExtensionTemplate::Raw`] passthrough.
+///
+/// Disallows:
+/// - RFC 8701 GREASE codepoints;
+/// - All rustls-modeled [`ExtensionType`] variants (including state/resumption/ECH
+///   extensions `35`, `41`, `42`, `64768`, `65037`, `65281`);
+/// - All IANA "TLS ExtensionType Values" assigned and reserved IDs not modeled in
+///   `rustls::ExtensionType`, including the contiguous `0..=63` range (`17`
+///   `status_request_v2`, `22` `encrypt_then_mac`, `28` `record_size_limit`, `34`
+///   `delegated_credential`, `40`/`46` Reserved, `56` `external_session_id`, `62`
+///   `tls_flags`, `63` `dane_clientid`) and known high/private-use IDs (`13172`,
+///   `17513`, `17613`, `30031`, `30032`, `35655`, `64768`, `65037`, `65280..=65535`).
+///
+/// Contract / ADR-0026 frozen fixture exception: `51764` (`0xca34`, temporarily
+/// registered by IANA for `trust_anchors`) is intentionally permitted as a
+/// controlled `Raw` passthrough (`<= MAX_RAW_EXTENSION_LEN`, never added to
+/// `sent_extensions`, so any SH/EE echo still fails closed).
 pub fn is_disallowed_raw_extension(typ: u16) -> bool {
+    // ADR-0026 / Contract frozen fixture exception (Chrome 159 `51764`): allowed up to
+    // MAX_RAW_EXTENSION_LEN (256 B) and never added to `sent_extensions` (SH/EE echo rejected).
+    if typ == 51764 {
+        return false;
+    }
     if is_grease(typ) {
         return true;
     }
@@ -145,10 +163,16 @@ pub fn is_disallowed_raw_extension(typ: u16) -> bool {
     }
     matches!(
         typ,
-        28 // record_size_limit (L2 forward slot)
-            | 34 // delegated_credential (RFC 9345, reserved)
-            | 17513 // application_settings_old (ALPS L2 forward slot)
-            | 17613 // application_settings (ALPS L2 forward slot)
+        0..=63 // IANA assigned & reserved block (17, 22, 24..=26, 28..=34, 36..=40, 46, 52..=56, 59..=63)
+            | 13172 // 0x3374 next_protocol_negotiation
+            | 17513 // 0x4469 application_settings_old (ALPS L2 forward slot)
+            | 17613 // 0x44cd application_settings (ALPS L2 forward slot)
+            | 30031 // 0x754f channel_id_old
+            | 30032 // 0x7550 channel_id
+            | 35655 // 0x8b47 legacy NSS padding
+            | 64768 // 0xfd00 ech_outer_extensions
+            | 65037 // 0xfe0d encrypted_client_hello
+            | 65280..=65535 // 0xff00..=0xffff IANA Reserved for Private Use (incl. 65281, 65445, 65486)
     )
 }
 
@@ -237,12 +261,21 @@ pub struct DfmAlpsSpec {
 }
 
 /// Controlled unknown extension passthrough (`ClientExtension::Raw`, C-09).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DfmRawExtension {
     /// Wire extension type ID (must not be GREASE or blacklisted).
     pub typ: u16,
     /// Raw extension body bytes (must be `<= MAX_RAW_EXTENSION_LEN`).
     pub payload: Vec<u8>,
+}
+
+impl fmt::Debug for DfmRawExtension {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DfmRawExtension")
+            .field("typ", &self.typ)
+            .field("len", &self.payload.len())
+            .finish()
+    }
 }
 
 /// Exact-order extension template entry for [`DfmProfile::extensions`].

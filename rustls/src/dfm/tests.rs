@@ -1644,25 +1644,160 @@ mod l1_tests {
     const CHROME_159_GOLDEN_JA3_MD5: &str = "b5528a804c15ae4de2f50a4b4d979bcc";
     const CHROME_159_GOLDEN_JA4: &str = "t13d1517h2_8daaf6152771_922a85523ee2";
 
-    /// Offline deterministic Brotli-tagged test codec so Chrome 159's
-    /// `CompressCertificate([Brotli])` is verified with a real matching
-    /// `CertDecompressor` under `--no-default-features --features dfm,std,tls12,logging` (R9).
-    #[derive(Debug)]
-    struct TestBrotliDecompressor;
+    /// Encodes `input` as a strictly RFC 7932 compliant Brotli byte stream using
+    /// `WBITS = 16` and standard uncompressed meta-blocks (`ISLAST = 0`, `MNIBBLES = 4`,
+    /// `ISUNCOMPRESSED = 1`), terminated by an empty final meta-block (`ISLAST = 1`,
+    /// `ISLASTEMPTY = 1`, byte `0x03`). Every output byte stream is valid RFC 7932 Brotli
+    /// decodable by any standard Brotli decoder.
+    fn rfc7932_brotli_encode_uncompressed(input: &[u8]) -> Vec<u8> {
+        if input.is_empty() {
+            // WBITS=16 (bit 0 = 0), ISLAST=1 (bit 1 = 1), ISLASTEMPTY=1 (bit 2 = 1), pad=00000.
+            return vec![0x06];
+        }
+        let mut out = Vec::with_capacity(input.len() + (input.len() / 65536 + 1) * 3 + 1);
+        for (idx, chunk) in input.chunks(65536).enumerate() {
+            let mlen_m1 = (chunk.len() - 1) as u32;
+            let header: u32 = if idx == 0 {
+                // Bit 0: WBITS=0 (16), Bit 1: ISLAST=0, Bits 2..3: MNIBBLES=00 (4 nibbles),
+                // Bits 4..19: MLEN-1, Bit 20: ISUNCOMPRESSED=1, Bits 21..23: 000 pad.
+                (mlen_m1 << 4) | (1u32 << 20)
+            } else {
+                // Byte-aligned subsequent meta-block:
+                // Bit 0: ISLAST=0, Bits 1..2: MNIBBLES=00 (4 nibbles),
+                // Bits 3..18: MLEN-1, Bit 19: ISUNCOMPRESSED=1, Bits 20..23: 0000 pad.
+                (mlen_m1 << 3) | (1u32 << 19)
+            };
+            out.push(header as u8);
+            out.push((header >> 8) as u8);
+            out.push((header >> 16) as u8);
+            out.extend_from_slice(chunk);
+        }
+        // Final byte-aligned empty last meta-block: ISLAST=1 (bit 0), ISLASTEMPTY=1 (bit 1).
+        out.push(0x03);
+        out
+    }
 
-    impl crate::compress::CertDecompressor for TestBrotliDecompressor {
+    /// Strictly parses and decodes an RFC 7932 Brotli uncompressed meta-block stream
+    /// (verifying `WBITS`, `MNIBBLES`, `ISUNCOMPRESSED`, zero alignment padding bits,
+    /// final empty meta-block, no trailing garbage, and exact expected output length).
+    fn rfc7932_brotli_decode_uncompressed(
+        input: &[u8],
+        output: &mut [u8],
+    ) -> Result<(), crate::compress::DecompressionFailed> {
+        struct BitReader<'a> {
+            bytes: &'a [u8],
+            byte_pos: usize,
+            bit_pos: u8,
+        }
+        impl<'a> BitReader<'a> {
+            fn read_bits(&mut self, n: u8) -> Result<u32, crate::compress::DecompressionFailed> {
+                let mut val = 0u32;
+                for i in 0..n {
+                    let b = *self
+                        .bytes
+                        .get(self.byte_pos)
+                        .ok_or(crate::compress::DecompressionFailed)?;
+                    let bit = (b >> self.bit_pos) & 1;
+                    val |= u32::from(bit) << i;
+                    self.bit_pos += 1;
+                    if self.bit_pos == 8 {
+                        self.bit_pos = 0;
+                        self.byte_pos += 1;
+                    }
+                }
+                Ok(val)
+            }
+            fn align_zero(&mut self) -> Result<(), crate::compress::DecompressionFailed> {
+                if self.bit_pos != 0 {
+                    let rem = 8 - self.bit_pos;
+                    if self.read_bits(rem)? != 0 {
+                        return Err(crate::compress::DecompressionFailed);
+                    }
+                }
+                Ok(())
+            }
+            fn read_exact_bytes(
+                &mut self,
+                dst: &mut [u8],
+            ) -> Result<(), crate::compress::DecompressionFailed> {
+                if self.bit_pos != 0 {
+                    return Err(crate::compress::DecompressionFailed);
+                }
+                let end = self
+                    .byte_pos
+                    .checked_add(dst.len())
+                    .ok_or(crate::compress::DecompressionFailed)?;
+                let slice = self
+                    .bytes
+                    .get(self.byte_pos..end)
+                    .ok_or(crate::compress::DecompressionFailed)?;
+                dst.copy_from_slice(slice);
+                self.byte_pos = end;
+                Ok(())
+            }
+        }
+
+        let mut br = BitReader {
+            bytes: input,
+            byte_pos: 0,
+            bit_pos: 0,
+        };
+        // Stream header: accept WBITS = 16 (single 0 bit).
+        if br.read_bits(1)? != 0 {
+            return Err(crate::compress::DecompressionFailed);
+        }
+
+        let mut out_pos = 0usize;
+        loop {
+            let is_last = br.read_bits(1)?;
+            if is_last == 1 {
+                let is_last_empty = br.read_bits(1)?;
+                if is_last_empty != 1 {
+                    return Err(crate::compress::DecompressionFailed);
+                }
+                br.align_zero()?;
+                break;
+            }
+            let mnibbles_code = br.read_bits(2)?;
+            if mnibbles_code == 3 {
+                return Err(crate::compress::DecompressionFailed);
+            }
+            let nibble_count = (mnibbles_code + 4) as u8;
+            let mlen_m1 = br.read_bits(nibble_count * 4)?;
+            let mlen = (mlen_m1 as usize) + 1;
+            let is_uncompressed = br.read_bits(1)?;
+            if is_uncompressed != 1 {
+                return Err(crate::compress::DecompressionFailed);
+            }
+            br.align_zero()?;
+            let next_pos = out_pos
+                .checked_add(mlen)
+                .ok_or(crate::compress::DecompressionFailed)?;
+            if next_pos > output.len() {
+                return Err(crate::compress::DecompressionFailed);
+            }
+            br.read_exact_bytes(&mut output[out_pos..next_pos])?;
+            out_pos = next_pos;
+        }
+
+        if br.byte_pos != input.len() || out_pos != output.len() {
+            return Err(crate::compress::DecompressionFailed);
+        }
+        Ok(())
+    }
+
+    #[cfg(not(feature = "brotli"))]
+    #[derive(Debug)]
+    struct Rfc7932BrotliDecompressor;
+
+    #[cfg(not(feature = "brotli"))]
+    impl crate::compress::CertDecompressor for Rfc7932BrotliDecompressor {
         fn decompress(
             &self,
             input: &[u8],
             output: &mut [u8],
         ) -> Result<(), crate::compress::DecompressionFailed> {
-            if input.len() != output.len() {
-                return Err(crate::compress::DecompressionFailed);
-            }
-            for (dst, &src) in output.iter_mut().zip(input.iter()) {
-                *dst = src ^ 0x5a;
-            }
-            Ok(())
+            rfc7932_brotli_decode_uncompressed(input, output)
         }
 
         fn algorithm(&self) -> CertificateCompressionAlgorithm {
@@ -1670,28 +1805,8 @@ mod l1_tests {
         }
     }
 
-    #[derive(Debug)]
-    struct TestBrotliCompressor;
-
-    impl crate::compress::CertCompressor for TestBrotliCompressor {
-        fn compress(
-            &self,
-            mut input: Vec<u8>,
-            _level: crate::compress::CompressionLevel,
-        ) -> Result<Vec<u8>, crate::compress::CompressionFailed> {
-            for b in &mut input {
-                *b ^= 0x5a;
-            }
-            Ok(input)
-        }
-
-        fn algorithm(&self) -> CertificateCompressionAlgorithm {
-            CertificateCompressionAlgorithm::Brotli
-        }
-    }
-
-    static TEST_BROTLI_DECOMPRESSOR: TestBrotliDecompressor = TestBrotliDecompressor;
-    static TEST_BROTLI_COMPRESSOR: TestBrotliCompressor = TestBrotliCompressor;
+    #[cfg(not(feature = "brotli"))]
+    static RFC7932_BROTLI_DECOMPRESSOR: Rfc7932BrotliDecompressor = Rfc7932BrotliDecompressor;
 
     fn make_dfm_client_config(
         provider: CryptoProvider,
@@ -1699,7 +1814,8 @@ mod l1_tests {
         profile: DfmProfile,
         alpn: Vec<Vec<u8>>,
     ) -> Arc<ClientConfig> {
-        let needs_test_brotli = profile.extensions.iter().any(|ext| {
+        #[cfg(not(feature = "brotli"))]
+        let needs_rfc7932_brotli = profile.extensions.iter().any(|ext| {
             matches!(
                 ext,
                 DfmExtensionTemplate::CompressCertificate(algs)
@@ -1711,14 +1827,15 @@ mod l1_tests {
             .expect("valid versions")
             .with_root_certificates(ecdsa_p256_roots())
             .with_no_client_auth();
-        if needs_test_brotli
+        #[cfg(not(feature = "brotli"))]
+        if needs_rfc7932_brotli
             && !cfg
                 .cert_decompressors
                 .iter()
                 .any(|d| d.algorithm() == CertificateCompressionAlgorithm::Brotli)
         {
             cfg.cert_decompressors
-                .push(&TEST_BROTLI_DECOMPRESSOR);
+                .push(&RFC7932_BROTLI_DECOMPRESSOR);
         }
         cfg.alpn_protocols = alpn;
         cfg.dfm_profile = Some(Arc::new(profile));
@@ -3096,8 +3213,9 @@ mod l1_tests {
                 .with_no_client_auth();
             cfg.key_log = key_log.clone();
             cfg.alpn_protocols = vec![b"h2".to_vec()];
+            #[cfg(not(feature = "brotli"))]
             cfg.cert_decompressors
-                .push(&TEST_BROTLI_DECOMPRESSOR);
+                .push(&RFC7932_BROTLI_DECOMPRESSOR);
             cfg.dfm_profile = echo_cfg.dfm_profile.clone();
 
             let mut client =
@@ -3462,14 +3580,16 @@ mod l1_tests {
 
     #[test]
     fn r1_dfm_trace_redacts_connection_material() {
-        // 1. Direct Debug redaction check on DfmWireExtensions and DfmConnectionState.
+        // 1. Direct Debug redaction check on public DfmRawExtension, DfmProfile, ClientConfig,
+        //    plus internal DfmWireExtensions and DfmConnectionState ({:?} and {:#?}).
         let sentinel_raw: [u8; 4] = [0xde, 0xad, 0xbe, 0xef];
+        let raw_ext = DfmRawExtension {
+            typ: 51764,
+            payload: sentinel_raw.to_vec(),
+        };
         let mut p = minimal_tls13_dfm_profile();
         p.extensions
-            .push(DfmExtensionTemplate::Raw(DfmRawExtension {
-                typ: 51764,
-                payload: sentinel_raw.to_vec(),
-            }));
+            .push(DfmExtensionTemplate::Raw(raw_ext.clone()));
         p.extensions
             .push(DfmExtensionTemplate::EchGrease(DfmEchGreaseSpec {
                 kdf_id: 0x0001,
@@ -3482,8 +3602,29 @@ mod l1_tests {
             default_provider(),
             &[&version::TLS13],
             p.clone(),
-            Vec::new(),
+            vec![b"h2".to_vec()],
         );
+        for (label, formatted) in [
+            ("DfmRawExtension {:?}", format!("{raw_ext:?}")),
+            ("DfmRawExtension {:#?}", format!("{raw_ext:#?}")),
+            ("DfmProfile {:?}", format!("{p:?}")),
+            ("DfmProfile {:#?}", format!("{p:#?}")),
+            ("ClientConfig {:?}", format!("{cfg:?}")),
+            ("ClientConfig {:#?}", format!("{cfg:#?}")),
+        ] {
+            assert!(
+                !formatted.contains("222, 173, 190, 239")
+                    && !formatted.contains("222,\n")
+                    && !formatted.contains("deadbeef")
+                    && !formatted.contains("payload:"),
+                "{label} must not leak DfmRawExtension payload bytes"
+            );
+            assert!(
+                formatted.contains("51764") && formatted.contains("len: 4"),
+                "{label} must preserve redacted typ/len metadata"
+            );
+        }
+
         let state =
             crate::dfm::DfmConnectionState::new(&p, cfg.crypto_provider().secure_random).unwrap();
         let state_dbg = format!("{state:?}");
@@ -3521,7 +3662,10 @@ mod l1_tests {
             "DfmWireExtensions Debug must not leak raw extension payload bytes"
         );
 
-        // 2. Real TRACE capture over CH1 -> HRR (with sentinel cookie) -> CH2 -> SH.
+        // 2. Real TRACE + DEBUG capture over:
+        //    (a) CH1 -> HRR (with sentinel cookie) -> CH2 -> SH
+        //    (b) Full TLS 1.3 handshake (EE, CertificateRequest, Certificate, CV, Finished, app data)
+        //    (c) Full TLS 1.2 handshake (SH, Certificate, OCSP CertificateStatus, SKE, CertificateRequest, Finished, app data)
         #[cfg(feature = "logging")]
         {
             struct TraceCaptureLogger;
@@ -3534,13 +3678,18 @@ mod l1_tests {
                     true
                 }
                 fn log(&self, record: &log::Record<'_>) {
-                    if record.level() == log::Level::Trace {
+                    if matches!(record.level(), log::Level::Trace | log::Level::Debug)
+                        && !record
+                            .target()
+                            .starts_with("rustls::server")
+                    {
                         let target = *TARGET_TID.lock().unwrap();
                         if target == Some(std::thread::current().id()) {
-                            CAPTURED
-                                .lock()
-                                .unwrap()
-                                .push(format!("{}", record.args()));
+                            CAPTURED.lock().unwrap().push(format!(
+                                "{}: {}",
+                                record.level(),
+                                record.args()
+                            ));
                         }
                     }
                 }
@@ -3549,7 +3698,7 @@ mod l1_tests {
 
             if log::set_logger(&LOGGER).is_err() {
                 // Another unit test in this binary already installed env_logger; re-exec just this
-                // test in an isolated subprocess so TRACE capture is never skipped.
+                // test in an isolated subprocess so TRACE/DEBUG capture is never skipped.
                 assert!(
                     std::env::var_os("PRISMITM_R1_TRACE_CHILD").is_none(),
                     "failed to install TraceCaptureLogger in isolated child process"
@@ -3564,7 +3713,7 @@ mod l1_tests {
                     .expect("spawn isolated trace capture test");
                 assert!(
                     status.success(),
-                    "isolated TRACE capture test failed (status={status})"
+                    "isolated TRACE/DEBUG capture test failed (status={status})"
                 );
                 return;
             }
@@ -3572,6 +3721,7 @@ mod l1_tests {
             log::set_max_level(log::LevelFilter::Trace);
             CAPTURED.lock().unwrap().clear();
 
+            // (a) Synthetic HRR + SH trace check.
             let mut client =
                 ClientConnection::new(cfg.clone(), ServerName::try_from("localhost").unwrap())
                     .unwrap();
@@ -3639,13 +3789,141 @@ mod l1_tests {
                 .unwrap();
             client.process_new_packets().unwrap();
 
+            // Helper optional client-cert verifier carrying a sentinel DN so both TLS 1.3 and
+            // TLS 1.2 servers send CertificateRequest while still allowing handshake completion.
+            #[derive(Debug)]
+            struct SentinelOptionalClientVerifier {
+                roots: [crate::DistinguishedName; 1],
+            }
+            impl crate::server::danger::ClientCertVerifier for SentinelOptionalClientVerifier {
+                fn offer_client_auth(&self) -> bool {
+                    true
+                }
+                fn client_auth_mandatory(&self) -> bool {
+                    false
+                }
+                fn root_hint_subjects(&self) -> &[crate::DistinguishedName] {
+                    &self.roots
+                }
+                fn verify_client_cert(
+                    &self,
+                    _end_entity: &CertificateDer<'_>,
+                    _intermediates: &[CertificateDer<'_>],
+                    _now: UnixTime,
+                ) -> Result<crate::server::danger::ClientCertVerified, Error> {
+                    Ok(crate::server::danger::ClientCertVerified::assertion())
+                }
+                fn verify_tls12_signature(
+                    &self,
+                    _message: &[u8],
+                    _cert: &CertificateDer<'_>,
+                    _dss: &DigitallySignedStruct,
+                ) -> Result<HandshakeSignatureValid, Error> {
+                    Ok(HandshakeSignatureValid::assertion())
+                }
+                fn verify_tls13_signature(
+                    &self,
+                    _message: &[u8],
+                    _cert: &CertificateDer<'_>,
+                    _dss: &DigitallySignedStruct,
+                ) -> Result<HandshakeSignatureValid, Error> {
+                    Ok(HandshakeSignatureValid::assertion())
+                }
+                fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+                    default_provider()
+                        .signature_verification_algorithms
+                        .supported_schemes()
+                }
+            }
+
+            let sentinel_dn_bytes: [u8; 6] = [0x30, 0x04, 0xca, 0xfe, 0xd0, 0x0d];
+            let sentinel_ocsp_bytes: [u8; 8] = [0xfa, 0xce, 0xb0, 0x0c, 0x11, 0x22, 0x33, 0x44];
+            let client_verifier = Arc::new(SentinelOptionalClientVerifier {
+                roots: [crate::DistinguishedName::from(sentinel_dn_bytes.to_vec())],
+            });
+            let (cert_chain, key_der) = ecdsa_p256_server_cert_and_key();
+            let leaf_der_prefix_dec = format!(
+                "{}, {}, {}, {}",
+                cert_chain[0].as_ref()[0],
+                cert_chain[0].as_ref()[1],
+                cert_chain[0].as_ref()[2],
+                cert_chain[0].as_ref()[3],
+            );
+            let leaf_der_hex = hex::encode(&cert_chain[0].as_ref()[..16]);
+
+            // (b) Full TLS 1.3 handshake to EE, CertificateRequest, Certificate, Finished & app data.
+            let mut srv13_cfg = ServerConfig::builder_with_provider(default_provider().into())
+                .with_protocol_versions(&[&version::TLS13])
+                .unwrap()
+                .with_client_cert_verifier(client_verifier.clone())
+                .with_single_cert_with_ocsp(
+                    cert_chain.clone(),
+                    key_der.clone_key(),
+                    sentinel_ocsp_bytes.to_vec(),
+                )
+                .unwrap();
+            srv13_cfg.alpn_protocols = vec![b"h2".to_vec()];
+            let mut c13 =
+                ClientConnection::new(cfg.clone(), ServerName::try_from("localhost").unwrap())
+                    .unwrap();
+            let mut s13 = ServerConnection::new(Arc::new(srv13_cfg)).unwrap();
+            let ch13_wire = transfer_client_to_server(&mut c13, &mut s13).unwrap();
+            let ch13 = parse_raw_client_hello(&ch13_wire);
+            complete_handshake(&mut c13, &mut s13).unwrap();
+            assert_bidirectional_app_data(&mut c13, &mut s13);
+
+            // (c) Full TLS 1.2 handshake with OCSP stapling + CertificateRequest + Finished & app data.
+            let tls12_profile = DfmProfile {
+                session_id_mode: DfmSessionIdMode::Empty,
+                cipher_suites: vec![DfmCipherSuiteEntry::Suite(
+                    CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                )],
+                extensions: vec![
+                    DfmExtensionTemplate::ServerName,
+                    DfmExtensionTemplate::ExtendedMasterSecret,
+                    DfmExtensionTemplate::StatusRequest,
+                    DfmExtensionTemplate::SupportedGroups(vec![DfmNamedGroupEntry::Group(
+                        NamedGroup::X25519,
+                    )]),
+                    DfmExtensionTemplate::EcPointFormats(vec![ECPointFormat::Uncompressed]),
+                    DfmExtensionTemplate::SignatureAlgorithms(vec![
+                        DfmSignatureSchemeEntry::Scheme(SignatureScheme::ECDSA_NISTP256_SHA256),
+                    ]),
+                    DfmExtensionTemplate::Raw(raw_ext),
+                ],
+            };
+            let cfg12 = make_dfm_client_config(
+                default_provider(),
+                &[&version::TLS12],
+                tls12_profile,
+                Vec::new(),
+            );
+            let srv12_cfg = ServerConfig::builder_with_provider(default_provider().into())
+                .with_protocol_versions(&[&version::TLS12])
+                .unwrap()
+                .with_client_cert_verifier(client_verifier)
+                .with_single_cert_with_ocsp(cert_chain, key_der, sentinel_ocsp_bytes.to_vec())
+                .unwrap();
+            let mut c12 =
+                ClientConnection::new(cfg12, ServerName::try_from("localhost").unwrap()).unwrap();
+            let mut s12 = ServerConnection::new(Arc::new(srv12_cfg)).unwrap();
+            let ch12_wire = transfer_client_to_server(&mut c12, &mut s12).unwrap();
+            let ch12 = parse_raw_client_hello(&ch12_wire);
+            complete_handshake(&mut c12, &mut s12).unwrap();
+            assert_bidirectional_app_data(&mut c12, &mut s12);
+
             let logs = CAPTURED.lock().unwrap().join("\n");
             *TARGET_TID.lock().unwrap() = None;
             let ch_rand_hex = hex::encode(ch1.random);
+            let ch13_rand_hex = hex::encode(ch13.random);
+            let ch12_rand_hex = hex::encode(ch12.random);
             let ch_sid_hex = hex::encode(&ch1.session_id);
+            let ch13_sid_hex = hex::encode(&ch13.session_id);
             let sh_rand_hex = hex::encode(sh_random);
             let cookie_hex = hex::encode(cookie_bytes);
             let raw_hex = hex::encode(sentinel_raw);
+            let ocsp_hex = hex::encode(sentinel_ocsp_bytes);
+            let dn_hex = hex::encode(sentinel_dn_bytes);
 
             assert!(
                 logs.contains("Sending DFM ClientHello"),
@@ -3660,37 +3938,52 @@ mod l1_tests {
                 "must emit DFM SH trace metadata"
             );
             assert!(
-                !logs.contains("encoded:"),
-                "TRACE must not dump raw encoded message"
+                logs.contains("TLS1.3 DFM encrypted extensions"),
+                "must emit redacted DFM EE debug metadata"
             );
             assert!(
-                !logs.contains(&ch_rand_hex),
-                "TRACE must not leak CH random"
+                logs.contains("Got DFM CertificateRequest"),
+                "must emit redacted DFM CertificateRequest debug metadata"
             );
             assert!(
-                !logs.contains(&ch_sid_hex),
-                "TRACE must not leak CH session_id"
+                logs.contains("Server stapled OCSP response (len=8)"),
+                "must emit redacted DFM OCSP trace metadata"
             );
             assert!(
-                !logs.contains(&sh_rand_hex),
-                "TRACE must not leak SH random"
+                logs.contains("Server cert chain (certs="),
+                "must emit redacted DFM server cert chain trace metadata"
             );
-            assert!(
-                !logs.contains(&cookie_hex),
-                "TRACE must not leak HRR cookie"
-            );
-            assert!(
-                !logs.contains("202, 254, 186, 190"),
-                "TRACE must not leak cookie bytes"
-            );
-            assert!(
-                !logs.contains(&raw_hex),
-                "TRACE must not leak Raw extension body"
-            );
-            assert!(
-                !logs.contains("222, 173, 190, 239"),
-                "TRACE must not leak Raw extension bytes"
-            );
+            for (label, forbidden) in [
+                ("encoded:", "encoded:"),
+                ("ServerExtensions {", "ServerExtensions {"),
+                ("CertificateRequestPayload", "CertificateRequestPayload"),
+                (
+                    "Server stapled OCSP response is",
+                    "Server stapled OCSP response is",
+                ),
+                ("Server cert is [", "Server cert is ["),
+                ("ch_rand_hex", ch_rand_hex.as_str()),
+                ("ch13_rand_hex", ch13_rand_hex.as_str()),
+                ("ch12_rand_hex", ch12_rand_hex.as_str()),
+                ("ch_sid_hex", ch_sid_hex.as_str()),
+                ("ch13_sid_hex", ch13_sid_hex.as_str()),
+                ("sh_rand_hex", sh_rand_hex.as_str()),
+                ("cookie_hex", cookie_hex.as_str()),
+                ("cookie_dec", "202, 254, 186, 190"),
+                ("raw_hex", raw_hex.as_str()),
+                ("raw_dec", "222, 173, 190, 239"),
+                ("ocsp_hex", ocsp_hex.as_str()),
+                ("ocsp_dec", "250, 206, 176, 12"),
+                ("dn_hex", dn_hex.as_str()),
+                ("dn_dec", "202, 254, 208, 13"),
+                ("leaf_der_hex", leaf_der_hex.as_str()),
+                ("leaf_der_prefix_dec", leaf_der_prefix_dec.as_str()),
+            ] {
+                assert!(
+                    !logs.contains(forbidden),
+                    "TRACE/DEBUG logs must not contain forbidden material marker: {label}"
+                );
+            }
         }
     }
 
@@ -3890,6 +4183,111 @@ mod l1_tests {
                 ))
             );
         }
+
+        // 5. require_ems = true: TLS 1.2 SH omitting EMS MUST fail with
+        //    ExtendedMasterSecretExtensionRequired for BOTH active (0xc02b) and
+        //    advertise-only (0x009c) suites; when EMS IS present, 0x009c still returns
+        //    AdvertiseOnlyCipherSuiteSelected (R2).
+        {
+            let ems_profile = DfmProfile {
+                session_id_mode: DfmSessionIdMode::Empty,
+                cipher_suites: vec![
+                    DfmCipherSuiteEntry::Suite(
+                        CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                    ),
+                    DfmCipherSuiteEntry::Suite(CipherSuite::TLS_RSA_WITH_AES_128_GCM_SHA256),
+                ],
+                extensions: vec![
+                    DfmExtensionTemplate::ServerName,
+                    DfmExtensionTemplate::ExtendedMasterSecret,
+                    DfmExtensionTemplate::SupportedGroups(vec![DfmNamedGroupEntry::Group(
+                        NamedGroup::X25519,
+                    )]),
+                    DfmExtensionTemplate::EcPointFormats(vec![ECPointFormat::Uncompressed]),
+                    DfmExtensionTemplate::SignatureAlgorithms(vec![
+                        DfmSignatureSchemeEntry::Scheme(SignatureScheme::ECDSA_NISTP256_SHA256),
+                    ]),
+                ],
+            };
+            let mut ems_cfg = ClientConfig::builder_with_provider(default_provider().into())
+                .with_protocol_versions(&[&version::TLS12])
+                .unwrap()
+                .with_root_certificates(ecdsa_p256_roots())
+                .with_no_client_auth();
+            ems_cfg.require_ems = true;
+            ems_cfg.dfm_profile = Some(Arc::new(ems_profile));
+            let ems_cfg = Arc::new(ems_cfg);
+
+            for suite in [
+                CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                CipherSuite::TLS_RSA_WITH_AES_128_GCM_SHA256,
+            ] {
+                let mut client = ClientConnection::new(
+                    ems_cfg.clone(),
+                    ServerName::try_from("localhost").unwrap(),
+                )
+                .unwrap();
+                let mut w = Vec::new();
+                client.write_tls(&mut w).unwrap();
+
+                let sh_no_ems = Message {
+                    version: ProtocolVersion::TLSv1_2,
+                    payload: MessagePayload::handshake(HandshakeMessagePayload(
+                        HandshakePayload::ServerHello(ServerHelloPayload {
+                            random: Random([0x55; 32]),
+                            compression_method: Compression::Null,
+                            cipher_suite: suite,
+                            legacy_version: ProtocolVersion::TLSv1_2,
+                            session_id: SessionId::empty(),
+                            extensions: Box::new(ServerExtensions::default()),
+                        }),
+                    )),
+                };
+                client
+                    .read_tls(&mut sh_no_ems.into_wire_bytes().as_slice())
+                    .unwrap();
+                assert_eq!(
+                    client.process_new_packets(),
+                    Err(Error::PeerIncompatible(
+                        PeerIncompatible::ExtendedMasterSecretExtensionRequired
+                    )),
+                    "require_ems=true without EMS must reject {suite:?} with ExtendedMasterSecretExtensionRequired"
+                );
+            }
+
+            let mut client =
+                ClientConnection::new(ems_cfg, ServerName::try_from("localhost").unwrap()).unwrap();
+            let mut w = Vec::new();
+            client.write_tls(&mut w).unwrap();
+            let sh_with_ems = Message {
+                version: ProtocolVersion::TLSv1_2,
+                payload: MessagePayload::handshake(HandshakeMessagePayload(
+                    HandshakePayload::ServerHello(ServerHelloPayload {
+                        random: Random([0x66; 32]),
+                        compression_method: Compression::Null,
+                        cipher_suite: CipherSuite::TLS_RSA_WITH_AES_128_GCM_SHA256,
+                        legacy_version: ProtocolVersion::TLSv1_2,
+                        session_id: SessionId::empty(),
+                        extensions: Box::new(ServerExtensions {
+                            extended_master_secret_ack: Some(()),
+                            ..ServerExtensions::default()
+                        }),
+                    }),
+                )),
+            };
+            client
+                .read_tls(&mut sh_with_ems.into_wire_bytes().as_slice())
+                .unwrap();
+            assert_eq!(
+                client.process_new_packets(),
+                Err(Error::Dfm(DfmError::AdvertiseOnlyCipherSuiteSelected {
+                    suite: CipherSuite::TLS_RSA_WITH_AES_128_GCM_SHA256,
+                    in_hello_retry_request: false,
+                    server_version: ProtocolVersion::TLSv1_2,
+                })),
+                "require_ems=true WITH EMS must still classify 0x009c as AdvertiseOnlyCipherSuiteSelected"
+            );
+        }
     }
 
     #[test]
@@ -3900,12 +4298,31 @@ mod l1_tests {
             12,     // srp
             14,     // use_srtp
             15,     // heartbeat
-            34,     // delegated_credential (reserved)
-            46,     // ticket_early_data_info
+            17,     // status_request_v2 (IANA assigned, not in rustls ExtensionType)
+            22,     // encrypt_then_mac (IANA assigned, not in rustls ExtensionType)
+            24,     // token_binding (IANA assigned)
+            28,     // record_size_limit (IANA assigned / L2)
+            34,     // delegated_credential (RFC 9345)
+            40,     // Reserved (IANA)
+            46,     // Reserved / ticket_early_data_info
             48,     // oid_filters
             49,     // post_handshake_auth
-            0x3374, // next_protocol_negotiation
-            0x754f, // channel_id
+            52,     // transparency_info (IANA assigned)
+            56,     // external_session_id (IANA assigned)
+            62,     // tls_flags (IANA assigned)
+            63,     // dane_clientid (IANA assigned)
+            0x3374, // 13172 next_protocol_negotiation
+            17513,  // application_settings_old (ALPS)
+            17613,  // application_settings (ALPS)
+            0x754f, // 30031 channel_id_old
+            0x7550, // 30032 channel_id
+            35655,  // legacy NSS padding
+            64768,  // ech_outer_extensions
+            65037,  // encrypted_client_hello
+            65280,  // Reserved for Private Use start
+            65281,  // renegotiation_info
+            65445,  // quic_transport_parameters_draft
+            65486,  // esni draft
         ] {
             let mut p = minimal_tls13_dfm_profile();
             p.extensions
@@ -3922,6 +4339,26 @@ mod l1_tests {
                 "Raw extension {known_or_reserved} must be rejected before sending"
             );
         }
+
+        // ADR-0026 / Contract frozen fixture exception: 51764 remains permitted up to 256 B.
+        let mut allowed_51764 = minimal_tls13_dfm_profile();
+        allowed_51764
+            .extensions
+            .push(DfmExtensionTemplate::Raw(DfmRawExtension {
+                typ: 51764,
+                payload: vec![0x00],
+            }));
+        let cfg_51764 = make_dfm_client_config(
+            default_provider(),
+            &[&version::TLS13],
+            allowed_51764,
+            Vec::new(),
+        );
+        let mut c =
+            ClientConnection::new(cfg_51764, ServerName::try_from("localhost").unwrap()).unwrap();
+        let mut w = Vec::new();
+        c.write_tls(&mut w).unwrap();
+        assert_eq!(parse_raw_client_hello(&w).ext(51764), Some(&[0x00][..]));
     }
 
     #[test]
@@ -4831,14 +5268,126 @@ mod l1_tests {
             Some(Error::Dfm(DfmError::InvalidProfile(_)))
         ));
 
-        // 2. With a matching CertDecompressor registered, Chrome 159 advertises Brotli on the wire,
-        //    preserves exact golden JA3/JA4, AND completes a real CompressedCertificate handshake.
-        let chrome_cfg = make_dfm_client_config(
-            default_provider(),
-            crate::DEFAULT_VERSIONS,
-            chrome_159_synthetic_profile(),
-            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+        // 2. Verify RFC 7932 uncompressed Brotli codec round-trip, corruption rejection,
+        //    and cross-interoperability with rustls's built-in Brotli decompressor when enabled.
+        let sample = b"prismitm-rfc7932-brotli-certificate-compression-probe-payload";
+        let encoded_rfc7932 = rfc7932_brotli_encode_uncompressed(sample);
+        let mut decoded_rfc7932 = vec![0u8; sample.len()];
+        rfc7932_brotli_decode_uncompressed(&encoded_rfc7932, &mut decoded_rfc7932)
+            .expect("RFC 7932 stream must decode cleanly");
+        assert_eq!(decoded_rfc7932.as_slice(), sample);
+        let mut corrupt = encoded_rfc7932.clone();
+        *corrupt.last_mut().unwrap() ^= 0xff;
+        assert!(
+            rfc7932_brotli_decode_uncompressed(&corrupt, &mut vec![0u8; sample.len()]).is_err(),
+            "corrupted RFC 7932 stream must fail decoding"
         );
+        #[cfg(feature = "brotli")]
+        {
+            let mut real_decoded = vec![0u8; sample.len()];
+            crate::compress::BROTLI_DECOMPRESSOR
+                .decompress(&encoded_rfc7932, &mut real_decoded)
+                .expect("real brotli crate must decode our RFC 7932 uncompressed stream");
+            assert_eq!(real_decoded.as_slice(), sample);
+        }
+
+        // 3. Instrumented real Brotli (when `brotli` feature is enabled) or RFC 7932 standard
+        //    uncompressed Brotli (when `brotli` feature is off): explicitly assert that the server
+        //    compressed AND the client actually received & decompressed algorithm 2 (Brotli)
+        //    CompressedCertificate (zero silent fallback to plain Certificate), preserved exact
+        //    Chrome 159 golden JA3/JA4, and completed Finished + bidirectional application data.
+        #[derive(Debug)]
+        struct ObservingBrotliCompressor {
+            calls: AtomicUsize,
+            compressed_len: AtomicUsize,
+            uncompressed_len: AtomicUsize,
+        }
+        impl crate::compress::CertCompressor for ObservingBrotliCompressor {
+            fn compress(
+                &self,
+                input: Vec<u8>,
+                level: crate::compress::CompressionLevel,
+            ) -> Result<Vec<u8>, crate::compress::CompressionFailed> {
+                self.uncompressed_len
+                    .store(input.len(), Ordering::SeqCst);
+                #[cfg(feature = "brotli")]
+                let out = crate::compress::BROTLI_COMPRESSOR.compress(input, level)?;
+                #[cfg(not(feature = "brotli"))]
+                let out = {
+                    let _ = level;
+                    rfc7932_brotli_encode_uncompressed(&input)
+                };
+                self.compressed_len
+                    .store(out.len(), Ordering::SeqCst);
+                self.calls
+                    .fetch_add(1, Ordering::SeqCst);
+                Ok(out)
+            }
+            fn algorithm(&self) -> CertificateCompressionAlgorithm {
+                CertificateCompressionAlgorithm::Brotli
+            }
+        }
+
+        #[derive(Debug)]
+        struct ObservingBrotliDecompressor {
+            calls: AtomicUsize,
+            decompressed_len: AtomicUsize,
+        }
+        impl crate::compress::CertDecompressor for ObservingBrotliDecompressor {
+            fn decompress(
+                &self,
+                input: &[u8],
+                output: &mut [u8],
+            ) -> Result<(), crate::compress::DecompressionFailed> {
+                #[cfg(feature = "brotli")]
+                crate::compress::BROTLI_DECOMPRESSOR.decompress(input, output)?;
+                #[cfg(not(feature = "brotli"))]
+                rfc7932_brotli_decode_uncompressed(input, output)?;
+                self.decompressed_len
+                    .store(output.len(), Ordering::SeqCst);
+                self.calls
+                    .fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn algorithm(&self) -> CertificateCompressionAlgorithm {
+                CertificateCompressionAlgorithm::Brotli
+            }
+        }
+
+        static OBS_COMPRESSOR: ObservingBrotliCompressor = ObservingBrotliCompressor {
+            calls: AtomicUsize::new(0),
+            compressed_len: AtomicUsize::new(0),
+            uncompressed_len: AtomicUsize::new(0),
+        };
+        static OBS_DECOMPRESSOR: ObservingBrotliDecompressor = ObservingBrotliDecompressor {
+            calls: AtomicUsize::new(0),
+            decompressed_len: AtomicUsize::new(0),
+        };
+        OBS_COMPRESSOR
+            .calls
+            .store(0, Ordering::SeqCst);
+        OBS_COMPRESSOR
+            .compressed_len
+            .store(0, Ordering::SeqCst);
+        OBS_COMPRESSOR
+            .uncompressed_len
+            .store(0, Ordering::SeqCst);
+        OBS_DECOMPRESSOR
+            .calls
+            .store(0, Ordering::SeqCst);
+        OBS_DECOMPRESSOR
+            .decompressed_len
+            .store(0, Ordering::SeqCst);
+
+        let mut chrome_cfg = ClientConfig::builder_with_provider(default_provider().into())
+            .with_protocol_versions(crate::DEFAULT_VERSIONS)
+            .unwrap()
+            .with_root_certificates(ecdsa_p256_roots())
+            .with_no_client_auth();
+        chrome_cfg.cert_decompressors = vec![&OBS_DECOMPRESSOR];
+        chrome_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        chrome_cfg.dfm_profile = Some(Arc::new(chrome_159_synthetic_profile()));
+
         let (cert_chain, key_der) = ecdsa_p256_server_cert_and_key();
         let mut srv_cfg = ServerConfig::builder_with_provider(default_provider().into())
             .with_protocol_versions(&[&version::TLS13])
@@ -4846,10 +5395,13 @@ mod l1_tests {
             .with_no_client_auth()
             .with_single_cert(cert_chain, key_der)
             .unwrap();
-        srv_cfg.cert_compressors = vec![&TEST_BROTLI_COMPRESSOR];
+        srv_cfg.cert_compressors = vec![&OBS_COMPRESSOR];
 
-        let mut client =
-            ClientConnection::new(chrome_cfg, ServerName::try_from("localhost").unwrap()).unwrap();
+        let mut client = ClientConnection::new(
+            Arc::new(chrome_cfg),
+            ServerName::try_from("localhost").unwrap(),
+        )
+        .unwrap();
         let mut server = ServerConnection::new(Arc::new(srv_cfg)).unwrap();
         let ch_wire = transfer_client_to_server(&mut client, &mut server).unwrap();
         let parsed = parse_raw_client_hello(&ch_wire);
@@ -4861,6 +5413,46 @@ mod l1_tests {
 
         complete_handshake(&mut client, &mut server).unwrap();
         assert_bidirectional_app_data(&mut client, &mut server);
+
+        assert_eq!(
+            OBS_COMPRESSOR
+                .calls
+                .load(Ordering::SeqCst),
+            1,
+            "server must actually compress certificate with algorithm 2 (Brotli)"
+        );
+        assert_eq!(
+            OBS_DECOMPRESSOR
+                .calls
+                .load(Ordering::SeqCst),
+            1,
+            "client must actually receive and decompress CompressedCertificate (algorithm 2), not fall back to plain Certificate"
+        );
+        assert_eq!(
+            OBS_DECOMPRESSOR
+                .decompressed_len
+                .load(Ordering::SeqCst),
+            OBS_COMPRESSOR
+                .uncompressed_len
+                .load(Ordering::SeqCst),
+            "decompressed certificate payload length must match uncompressed certificate length"
+        );
+        assert!(
+            OBS_DECOMPRESSOR
+                .decompressed_len
+                .load(Ordering::SeqCst)
+                > 0
+        );
+        #[cfg(feature = "brotli")]
+        assert!(
+            OBS_COMPRESSOR
+                .compressed_len
+                .load(Ordering::SeqCst)
+                < OBS_COMPRESSOR
+                    .uncompressed_len
+                    .load(Ordering::SeqCst),
+            "real brotli compression must shrink the certificate payload"
+        );
     }
 
     #[test]
@@ -4927,5 +5519,428 @@ mod l1_tests {
                 PeerMisbehaved::UnexpectedCleartextExtension
             ))
         );
+    }
+
+    #[test]
+    fn r15_advertise_only_policy_precedes_custom_crypto_provider() {
+        #[derive(Debug)]
+        struct CountingAdvertiseOnlyKxGroup {
+            group: NamedGroup,
+            starts: AtomicUsize,
+        }
+
+        impl crate::crypto::SupportedKxGroup for CountingAdvertiseOnlyKxGroup {
+            fn start(&self) -> Result<Box<dyn crate::crypto::ActiveKeyExchange>, Error> {
+                self.starts
+                    .fetch_add(1, Ordering::SeqCst);
+                Err(Error::General(format!(
+                    "sentinel-advertise-only-kx-started:{:?}",
+                    self.group
+                )))
+            }
+
+            fn name(&self) -> NamedGroup {
+                self.group
+            }
+        }
+
+        static P521_GROUP: CountingAdvertiseOnlyKxGroup = CountingAdvertiseOnlyKxGroup {
+            group: NamedGroup::secp521r1,
+            starts: AtomicUsize::new(0),
+        };
+        static KYBER_OLD_GROUP: CountingAdvertiseOnlyKxGroup = CountingAdvertiseOnlyKxGroup {
+            group: NamedGroup::Unknown(0x6399),
+            starts: AtomicUsize::new(0),
+        };
+        P521_GROUP
+            .starts
+            .store(0, Ordering::SeqCst);
+        KYBER_OLD_GROUP
+            .starts
+            .store(0, Ordering::SeqCst);
+
+        // Build a custom CryptoProvider that advertises P-521, obsolete Kyber 0x6399, AND
+        // static RSA 0x009c as if they were supported by the provider.
+        let crate::SupportedCipherSuite::Tls12(base_tls12) =
+            crate::crypto::ring::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+        else {
+            unreachable!();
+        };
+        let custom_rsa_suite: &'static crate::Tls12CipherSuite =
+            Box::leak(Box::new(crate::Tls12CipherSuite {
+                common: crate::suites::CipherSuiteCommon {
+                    suite: CipherSuite::TLS_RSA_WITH_AES_128_GCM_SHA256,
+                    ..base_tls12.common
+                },
+                prf_provider: base_tls12.prf_provider,
+                kx: base_tls12.kx,
+                sign: base_tls12.sign,
+                aead_alg: base_tls12.aead_alg,
+            }));
+
+        let mut custom_provider = default_provider();
+        custom_provider
+            .kx_groups
+            .push(&P521_GROUP);
+        custom_provider
+            .kx_groups
+            .push(&KYBER_OLD_GROUP);
+        custom_provider
+            .cipher_suites
+            .push(crate::SupportedCipherSuite::Tls12(custom_rsa_suite));
+
+        // 1. CH1 explicitly requesting KeyShare([P-521]) or KeyShare([0x6399]) MUST be rejected
+        //    at ClientConnection::new with 0 start() calls.
+        for adv_group in [NamedGroup::secp521r1, NamedGroup::Unknown(0x6399)] {
+            let mut p = minimal_tls13_dfm_profile();
+            p.extensions[1] = DfmExtensionTemplate::SupportedGroups(vec![
+                DfmNamedGroupEntry::Group(NamedGroup::X25519),
+                DfmNamedGroupEntry::Group(adv_group),
+            ]);
+            p.extensions[3] = DfmExtensionTemplate::KeyShare(vec![
+                DfmKeyShareEntry::Group(NamedGroup::X25519),
+                DfmKeyShareEntry::Group(adv_group),
+            ]);
+            let cfg =
+                make_dfm_client_config(custom_provider.clone(), &[&version::TLS13], p, Vec::new());
+            assert!(
+                matches!(
+                    ClientConnection::new(cfg, ServerName::try_from("localhost").unwrap()).err(),
+                    Some(Error::Dfm(DfmError::InvalidProfile(_)))
+                ),
+                "KeyShare for advertise-only {adv_group:?} must be rejected before send"
+            );
+        }
+        assert_eq!(P521_GROUP.starts.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            KYBER_OLD_GROUP
+                .starts
+                .load(Ordering::SeqCst),
+            0
+        );
+
+        // 2. CH1 advertising P-521 & 0x6399 in supported_groups (with only X25519 key_share):
+        //    both appear on wire, and HRR selecting either MUST fail closed with 0 start() calls.
+        let mut hrr_profile = minimal_tls13_dfm_profile();
+        hrr_profile.extensions[1] = DfmExtensionTemplate::SupportedGroups(vec![
+            DfmNamedGroupEntry::Group(NamedGroup::X25519),
+            DfmNamedGroupEntry::Group(NamedGroup::secp521r1),
+            DfmNamedGroupEntry::Group(NamedGroup::Unknown(0x6399)),
+        ]);
+        let hrr_cfg = make_dfm_client_config(
+            custom_provider.clone(),
+            &[&version::TLS13],
+            hrr_profile,
+            Vec::new(),
+        );
+        for adv_group in [NamedGroup::secp521r1, NamedGroup::Unknown(0x6399)] {
+            let mut client =
+                ClientConnection::new(hrr_cfg.clone(), ServerName::try_from("localhost").unwrap())
+                    .unwrap();
+            let mut ch1_wire = Vec::new();
+            client.write_tls(&mut ch1_wire).unwrap();
+            let ch1 = parse_raw_client_hello(&ch1_wire);
+            assert!(
+                ch1.supported_groups()
+                    .unwrap()
+                    .contains(&u16::from(adv_group)),
+                "wire supported_groups must still advertise {adv_group:?}"
+            );
+
+            let hrr = Message {
+                version: ProtocolVersion::TLSv1_2,
+                payload: MessagePayload::handshake(HandshakeMessagePayload(
+                    HandshakePayload::HelloRetryRequest(HelloRetryRequest {
+                        legacy_version: ProtocolVersion::TLSv1_2,
+                        session_id: SessionId::read_bytes(&{
+                            let mut v = vec![ch1.session_id.len() as u8];
+                            v.extend_from_slice(&ch1.session_id);
+                            v
+                        })
+                        .unwrap(),
+                        cipher_suite: CipherSuite::TLS13_AES_128_GCM_SHA256,
+                        extensions: HelloRetryRequestExtensions {
+                            supported_versions: Some(ProtocolVersion::TLSv1_3),
+                            key_share: Some(adv_group),
+                            ..HelloRetryRequestExtensions::default()
+                        },
+                    }),
+                )),
+            };
+            client
+                .read_tls(&mut hrr.into_wire_bytes().as_slice())
+                .unwrap();
+            assert_eq!(
+                client.process_new_packets(),
+                Err(Error::PeerMisbehaved(
+                    PeerMisbehaved::IllegalHelloRetryRequestWithUnofferedNamedGroup
+                )),
+                "HRR selecting advertise-only {adv_group:?} must be rejected under custom provider"
+            );
+        }
+        assert_eq!(P521_GROUP.starts.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            KYBER_OLD_GROUP
+                .starts
+                .load(Ordering::SeqCst),
+            0
+        );
+
+        // 3. TLS 1.2 SKE selecting advertised P-521 under custom provider MUST reject with
+        //    SelectedUnofferedKxGroup and 0 start() calls.
+        {
+            #[derive(Debug)]
+            struct AcceptAllVerifier;
+            impl ServerCertVerifier for AcceptAllVerifier {
+                fn verify_server_cert(
+                    &self,
+                    _end_entity: &CertificateDer<'_>,
+                    _intermediates: &[CertificateDer<'_>],
+                    _server_name: &ServerName<'_>,
+                    _ocsp_response: &[u8],
+                    _now: UnixTime,
+                ) -> Result<ServerCertVerified, Error> {
+                    Ok(ServerCertVerified::assertion())
+                }
+                fn verify_tls12_signature(
+                    &self,
+                    _message: &[u8],
+                    _cert: &CertificateDer<'_>,
+                    _dss: &DigitallySignedStruct,
+                ) -> Result<HandshakeSignatureValid, Error> {
+                    Ok(HandshakeSignatureValid::assertion())
+                }
+                fn verify_tls13_signature(
+                    &self,
+                    _message: &[u8],
+                    _cert: &CertificateDer<'_>,
+                    _dss: &DigitallySignedStruct,
+                ) -> Result<HandshakeSignatureValid, Error> {
+                    Ok(HandshakeSignatureValid::assertion())
+                }
+                fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+                    vec![SignatureScheme::ECDSA_NISTP256_SHA256]
+                }
+            }
+
+            let tls12_p = DfmProfile {
+                session_id_mode: DfmSessionIdMode::Empty,
+                cipher_suites: vec![DfmCipherSuiteEntry::Suite(
+                    CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                )],
+                extensions: vec![
+                    DfmExtensionTemplate::ServerName,
+                    DfmExtensionTemplate::ExtendedMasterSecret,
+                    DfmExtensionTemplate::SupportedGroups(vec![
+                        DfmNamedGroupEntry::Group(NamedGroup::X25519),
+                        DfmNamedGroupEntry::Group(NamedGroup::secp521r1),
+                    ]),
+                    DfmExtensionTemplate::EcPointFormats(vec![ECPointFormat::Uncompressed]),
+                    DfmExtensionTemplate::SignatureAlgorithms(vec![
+                        DfmSignatureSchemeEntry::Scheme(SignatureScheme::ECDSA_NISTP256_SHA256),
+                    ]),
+                ],
+            };
+            let mut cfg12 = ClientConfig::builder_with_provider(custom_provider.clone().into())
+                .with_protocol_versions(&[&version::TLS12])
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AcceptAllVerifier))
+                .with_no_client_auth();
+            cfg12.dfm_profile = Some(Arc::new(tls12_p));
+            let mut client =
+                ClientConnection::new(Arc::new(cfg12), ServerName::try_from("localhost").unwrap())
+                    .unwrap();
+            let mut w = Vec::new();
+            client.write_tls(&mut w).unwrap();
+
+            let sh = Message {
+                version: ProtocolVersion::TLSv1_2,
+                payload: MessagePayload::handshake(HandshakeMessagePayload(
+                    HandshakePayload::ServerHello(ServerHelloPayload {
+                        random: Random([0x12; 32]),
+                        compression_method: Compression::Null,
+                        cipher_suite: CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                        legacy_version: ProtocolVersion::TLSv1_2,
+                        session_id: SessionId::empty(),
+                        extensions: Box::new(ServerExtensions {
+                            extended_master_secret_ack: Some(()),
+                            ..ServerExtensions::default()
+                        }),
+                    }),
+                )),
+            };
+            let cert = Message {
+                version: ProtocolVersion::TLSv1_2,
+                payload: MessagePayload::handshake(HandshakeMessagePayload(
+                    HandshakePayload::Certificate(CertificateChain(vec![CertificateDer::from(
+                        &b"dummy"[..],
+                    )])),
+                )),
+            };
+            let ske = Message {
+                version: ProtocolVersion::TLSv1_2,
+                payload: MessagePayload::handshake(HandshakeMessagePayload(
+                    HandshakePayload::ServerKeyExchange(ServerKeyExchangePayload::Known(
+                        ServerKeyExchange {
+                            dss: DigitallySignedStruct::new(
+                                SignatureScheme::ECDSA_NISTP256_SHA256,
+                                vec![0xaa; 64],
+                            ),
+                            params: ServerKeyExchangeParams::Ecdh(ServerEcdhParams {
+                                curve_params: EcParameters {
+                                    curve_type: ECCurveType::NamedCurve,
+                                    named_group: NamedGroup::secp521r1,
+                                },
+                                public: PayloadU8::new(vec![0x04; 133]),
+                            }),
+                        },
+                    )),
+                )),
+            };
+            let done = Message {
+                version: ProtocolVersion::TLSv1_2,
+                payload: MessagePayload::handshake(HandshakeMessagePayload(
+                    HandshakePayload::ServerHelloDone,
+                )),
+            };
+            let mut err = Ok(());
+            for msg in [sh, cert, ske, done] {
+                client
+                    .read_tls(&mut msg.into_wire_bytes().as_slice())
+                    .unwrap();
+                if let Err(e) = client.process_new_packets() {
+                    err = Err(e);
+                    break;
+                }
+            }
+            assert_eq!(
+                err,
+                Err(Error::PeerMisbehaved(
+                    PeerMisbehaved::SelectedUnofferedKxGroup
+                ))
+            );
+            assert_eq!(P521_GROUP.starts.load(Ordering::SeqCst), 0);
+        }
+
+        // 4. Custom provider registering advertise-only static RSA 0x009c:
+        //    (a) Profile offering ONLY 0x009c MUST still fail with NoActiveCipherSuites;
+        //    (b) TLS 1.2 SH selecting 0x009c MUST still return AdvertiseOnlyCipherSuiteSelected;
+        //    (c) TLS 1.3 HRR selecting 0x009c MUST still return AdvertiseOnlyCipherSuiteSelected.
+        {
+            let rsa_only = DfmProfile {
+                session_id_mode: DfmSessionIdMode::Empty,
+                cipher_suites: vec![DfmCipherSuiteEntry::Suite(
+                    CipherSuite::TLS_RSA_WITH_AES_128_GCM_SHA256,
+                )],
+                extensions: vec![
+                    DfmExtensionTemplate::ServerName,
+                    DfmExtensionTemplate::ExtendedMasterSecret,
+                    DfmExtensionTemplate::SupportedGroups(vec![DfmNamedGroupEntry::Group(
+                        NamedGroup::X25519,
+                    )]),
+                    DfmExtensionTemplate::EcPointFormats(vec![ECPointFormat::Uncompressed]),
+                    DfmExtensionTemplate::SignatureAlgorithms(vec![
+                        DfmSignatureSchemeEntry::Scheme(SignatureScheme::ECDSA_NISTP256_SHA256),
+                    ]),
+                ],
+            };
+            let rsa_only_cfg = make_dfm_client_config(
+                custom_provider.clone(),
+                &[&version::TLS12],
+                rsa_only,
+                Vec::new(),
+            );
+            assert_eq!(
+                ClientConnection::new(rsa_only_cfg, ServerName::try_from("localhost").unwrap())
+                    .err(),
+                Some(Error::Dfm(DfmError::NoActiveCipherSuites)),
+                "advertise-only 0x009c must never count as active even if in custom CryptoProvider"
+            );
+
+            let mut mixed = minimal_tls13_dfm_profile();
+            mixed.cipher_suites = vec![
+                DfmCipherSuiteEntry::Suite(CipherSuite::TLS13_AES_128_GCM_SHA256),
+                DfmCipherSuiteEntry::Suite(CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256),
+                DfmCipherSuiteEntry::Suite(CipherSuite::TLS_RSA_WITH_AES_128_GCM_SHA256),
+            ];
+            mixed.extensions[4] = DfmExtensionTemplate::SupportedVersions(vec![
+                DfmVersionEntry::Version(ProtocolVersion::TLSv1_3),
+                DfmVersionEntry::Version(ProtocolVersion::TLSv1_2),
+            ]);
+            let mixed_cfg =
+                make_dfm_client_config(custom_provider, crate::DEFAULT_VERSIONS, mixed, Vec::new());
+
+            // (b) SH selecting 0x009c
+            let mut c_sh = ClientConnection::new(
+                mixed_cfg.clone(),
+                ServerName::try_from("localhost").unwrap(),
+            )
+            .unwrap();
+            let mut w = Vec::new();
+            c_sh.write_tls(&mut w).unwrap();
+            let sh = Message {
+                version: ProtocolVersion::TLSv1_2,
+                payload: MessagePayload::handshake(HandshakeMessagePayload(
+                    HandshakePayload::ServerHello(ServerHelloPayload {
+                        random: Random([0x77; 32]),
+                        compression_method: Compression::Null,
+                        cipher_suite: CipherSuite::TLS_RSA_WITH_AES_128_GCM_SHA256,
+                        legacy_version: ProtocolVersion::TLSv1_2,
+                        session_id: SessionId::empty(),
+                        extensions: Box::new(ServerExtensions::default()),
+                    }),
+                )),
+            };
+            c_sh.read_tls(&mut sh.into_wire_bytes().as_slice())
+                .unwrap();
+            assert_eq!(
+                c_sh.process_new_packets(),
+                Err(Error::Dfm(DfmError::AdvertiseOnlyCipherSuiteSelected {
+                    suite: CipherSuite::TLS_RSA_WITH_AES_128_GCM_SHA256,
+                    in_hello_retry_request: false,
+                    server_version: ProtocolVersion::TLSv1_2,
+                }))
+            );
+
+            // (c) HRR selecting 0x009c
+            let mut c_hrr =
+                ClientConnection::new(mixed_cfg, ServerName::try_from("localhost").unwrap())
+                    .unwrap();
+            let mut w = Vec::new();
+            c_hrr.write_tls(&mut w).unwrap();
+            let ch1 = parse_raw_client_hello(&w);
+            let hrr = Message {
+                version: ProtocolVersion::TLSv1_2,
+                payload: MessagePayload::handshake(HandshakeMessagePayload(
+                    HandshakePayload::HelloRetryRequest(HelloRetryRequest {
+                        legacy_version: ProtocolVersion::TLSv1_2,
+                        session_id: SessionId::read_bytes(&{
+                            let mut v = vec![ch1.session_id.len() as u8];
+                            v.extend_from_slice(&ch1.session_id);
+                            v
+                        })
+                        .unwrap(),
+                        cipher_suite: CipherSuite::TLS_RSA_WITH_AES_128_GCM_SHA256,
+                        extensions: HelloRetryRequestExtensions {
+                            supported_versions: Some(ProtocolVersion::TLSv1_3),
+                            key_share: Some(NamedGroup::secp256r1),
+                            ..HelloRetryRequestExtensions::default()
+                        },
+                    }),
+                )),
+            };
+            c_hrr
+                .read_tls(&mut hrr.into_wire_bytes().as_slice())
+                .unwrap();
+            assert_eq!(
+                c_hrr.process_new_packets(),
+                Err(Error::Dfm(DfmError::AdvertiseOnlyCipherSuiteSelected {
+                    suite: CipherSuite::TLS_RSA_WITH_AES_128_GCM_SHA256,
+                    in_hello_retry_request: true,
+                    server_version: ProtocolVersion::TLSv1_3,
+                }))
+            );
+        }
     }
 }

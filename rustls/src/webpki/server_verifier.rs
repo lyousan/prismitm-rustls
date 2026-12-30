@@ -270,6 +270,10 @@ impl ServerCertVerifier for WebPkiServerVerifier {
         )?;
 
         if !ocsp_response.is_empty() {
+            // PRISMITM-DFM: Log only redacted OCSP response length under DFM builds (R1).
+            #[cfg(feature = "dfm")]
+            trace!("Unvalidated OCSP response (len={})", ocsp_response.len());
+            #[cfg(not(feature = "dfm"))]
             trace!("Unvalidated OCSP response: {:?}", ocsp_response.to_vec());
         }
 

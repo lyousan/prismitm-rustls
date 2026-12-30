@@ -1020,64 +1020,72 @@ impl State<ClientConnectionData> for ExpectServerHello {
                         ));
                     }
 
-                    match config.find_cipher_suite(selected, cx.common.protocol) {
-                        Some(suite) => suite,
-                        None if crate::dfm::is_advertise_only_cipher_suite(selected) => {
-                            // PRISMITM-DFM: Validate version, post-HRR suite consistency,
-                            // RFC 8446 §4.1.3 downgrade sentinel, and non-empty compatibility
-                            // session_id echo BEFORE classifying as B-05 AdvertiseOnlyCipherSuiteSelected (R2).
-                            if version != TLSv1_2 {
-                                return Err(cx.common.send_fatal_alert(
-                                    AlertDescription::IllegalParameter,
-                                    PeerMisbehaved::SelectedUnusableCipherSuiteForVersion,
-                                ));
-                            }
-                            if self.suite.is_some() {
-                                return Err(cx.common.send_fatal_alert(
-                                    AlertDescription::IllegalParameter,
-                                    PeerMisbehaved::SelectedDifferentCipherSuiteAfterRetry,
-                                ));
-                            }
-                            #[cfg(feature = "tls12")]
-                            if tls13_supported
-                                && server_hello.random.0[24..] == crate::tls12::DOWNGRADE_SENTINEL
-                            {
-                                return Err(cx.common.send_fatal_alert(
-                                    AlertDescription::IllegalParameter,
-                                    PeerMisbehaved::AttemptedDowngradeToTls12WhenTls13IsSupported,
-                                ));
-                            }
-                            if self.input.resuming.is_none()
-                                && !self
-                                    .input
-                                    .session_id
-                                    .as_ref()
-                                    .is_empty()
-                                && self.input.session_id == server_hello.session_id
-                            {
-                                return Err(cx.common.send_fatal_alert(
-                                    AlertDescription::IllegalParameter,
-                                    PeerMisbehaved::ServerEchoedCompatibilitySessionId,
-                                ));
-                            }
+                    // PRISMITM-DFM: Check advertise-only suite policy BEFORE CryptoProvider lookup (R15),
+                    // and validate version, post-HRR suite consistency, RFC 8446 §4.1.3 downgrade
+                    // sentinel, compatibility session_id echo, and require_ems BEFORE B-05 classification (R2).
+                    if crate::dfm::is_advertise_only_cipher_suite(selected) {
+                        if version != TLSv1_2 {
                             return Err(cx.common.send_fatal_alert(
-                                AlertDescription::HandshakeFailure,
-                                Error::Dfm(
-                                    crate::dfm::DfmError::AdvertiseOnlyCipherSuiteSelected {
-                                        suite: selected,
-                                        in_hello_retry_request: false,
-                                        server_version: version,
-                                    },
-                                ),
+                                AlertDescription::IllegalParameter,
+                                PeerMisbehaved::SelectedUnusableCipherSuiteForVersion,
                             ));
                         }
-                        None => {
+                        if self.suite.is_some() {
                             return Err(cx.common.send_fatal_alert(
-                                AlertDescription::HandshakeFailure,
-                                PeerMisbehaved::SelectedUnofferedCipherSuite,
+                                AlertDescription::IllegalParameter,
+                                PeerMisbehaved::SelectedDifferentCipherSuiteAfterRetry,
                             ));
                         }
+                        #[cfg(feature = "tls12")]
+                        if tls13_supported
+                            && server_hello.random.0[24..] == crate::tls12::DOWNGRADE_SENTINEL
+                        {
+                            return Err(cx.common.send_fatal_alert(
+                                AlertDescription::IllegalParameter,
+                                PeerMisbehaved::AttemptedDowngradeToTls12WhenTls13IsSupported,
+                            ));
+                        }
+                        if self.input.resuming.is_none()
+                            && !self
+                                .input
+                                .session_id
+                                .as_ref()
+                                .is_empty()
+                            && self.input.session_id == server_hello.session_id
+                        {
+                            return Err(cx.common.send_fatal_alert(
+                                AlertDescription::IllegalParameter,
+                                PeerMisbehaved::ServerEchoedCompatibilitySessionId,
+                            ));
+                        }
+                        #[cfg(feature = "tls12")]
+                        if config.require_ems
+                            && server_hello
+                                .extended_master_secret_ack
+                                .is_none()
+                        {
+                            return Err(cx.common.send_fatal_alert(
+                                AlertDescription::HandshakeFailure,
+                                PeerIncompatible::ExtendedMasterSecretExtensionRequired,
+                            ));
+                        }
+                        return Err(cx.common.send_fatal_alert(
+                            AlertDescription::HandshakeFailure,
+                            Error::Dfm(crate::dfm::DfmError::AdvertiseOnlyCipherSuiteSelected {
+                                suite: selected,
+                                in_hello_retry_request: false,
+                                server_version: version,
+                            }),
+                        ));
                     }
+
+                    let Some(suite) = config.find_cipher_suite(selected, cx.common.protocol) else {
+                        return Err(cx.common.send_fatal_alert(
+                            AlertDescription::HandshakeFailure,
+                            PeerMisbehaved::SelectedUnofferedCipherSuite,
+                        ));
+                    };
+                    suite
                 }
                 #[cfg(not(feature = "dfm"))]
                 unreachable!()
@@ -1168,6 +1176,7 @@ impl State<ClientConnectionData> for ExpectServerHello {
                     suite,
                     transcript,
                     self.early_data_key_schedule,
+                    // PRISMITM-DFM: Pass typed OfferedKeyShares to TLS 1.3 ServerHello handler (R11).
                     key_shares,
                     &m,
                     self.ech_state,
@@ -1294,22 +1303,24 @@ impl ExpectServerHelloOrHelloRetryRequest {
                 ));
             }
 
+            // PRISMITM-DFM: Check advertise-only suite policy BEFORE CryptoProvider lookup in HRR (R15).
+            if crate::dfm::is_advertise_only_cipher_suite(selected_suite) {
+                return Err(cx.common.send_fatal_alert(
+                    AlertDescription::HandshakeFailure,
+                    Error::Dfm(crate::dfm::DfmError::AdvertiseOnlyCipherSuiteSelected {
+                        suite: selected_suite,
+                        in_hello_retry_request: true,
+                        server_version: ProtocolVersion::TLSv1_3,
+                    }),
+                ));
+            }
+
             let cs = match config.find_cipher_suite(selected_suite, cx.common.protocol) {
                 Some(cs) if cs.version().version == ProtocolVersion::TLSv1_3 => cs,
                 Some(_) => {
                     return Err(cx.common.send_fatal_alert(
                         AlertDescription::IllegalParameter,
                         PeerMisbehaved::SelectedUnusableCipherSuiteForVersion,
-                    ));
-                }
-                None if crate::dfm::is_advertise_only_cipher_suite(selected_suite) => {
-                    return Err(cx.common.send_fatal_alert(
-                        AlertDescription::HandshakeFailure,
-                        Error::Dfm(crate::dfm::DfmError::AdvertiseOnlyCipherSuiteSelected {
-                            suite: selected_suite,
-                            in_hello_retry_request: true,
-                            server_version: ProtocolVersion::TLSv1_3,
-                        }),
                     ));
                 }
                 None => {
@@ -1342,11 +1353,13 @@ impl ExpectServerHelloOrHelloRetryRequest {
                         ));
                     }
 
-                    let offered_active = cx
-                        .data
-                        .dfm_offered
-                        .as_ref()
-                        .is_some_and(|dfm| dfm.active_groups.contains(&req_group));
+                    // PRISMITM-DFM: Enforce advertise-only named group policy BEFORE CryptoProvider lookup in HRR (R15).
+                    let offered_active = !crate::dfm::is_advertise_only_named_group(req_group)
+                        && cx
+                            .data
+                            .dfm_offered
+                            .as_ref()
+                            .is_some_and(|dfm| dfm.active_groups.contains(&req_group));
                     if !offered_active {
                         return Err(cx.common.send_fatal_alert(
                             AlertDescription::IllegalParameter,

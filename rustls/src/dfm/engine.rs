@@ -577,7 +577,11 @@ pub(crate) fn validate_profile(
                     offered_renegotiation_scsv = true;
                     continue;
                 }
-                if let Some(active) = config.find_cipher_suite(canonical_suite, protocol) {
+                // Enforce advertise-only cipher suite policy BEFORE CryptoProvider lookup
+                // so static RSA / TLS 1.2 CBC/DHE suites never activate under custom providers (R15).
+                if is_advertise_only_cipher_suite(canonical_suite) {
+                    // Advertise-only: emitted on wire, rejected fail-closed if selected in SH / HRR.
+                } else if let Some(active) = config.find_cipher_suite(canonical_suite, protocol) {
                     match active.version().version {
                         ProtocolVersion::TLSv1_3 if versions.tls13 => {
                             active_tls13_suites += 1;
@@ -595,7 +599,7 @@ pub(crate) fn validate_profile(
                             // Suite is in provider, but its TLS version isn't offered in this profile.
                         }
                     }
-                } else if !is_advertise_only_cipher_suite(canonical_suite) {
+                } else {
                     return Err(DfmError::InvalidCipherSuite(canonical_suite).into());
                 }
             }
@@ -638,18 +642,24 @@ pub(crate) fn validate_profile(
                     if !all_offered_groups.insert(raw_id) {
                         return Err(DfmError::InvalidProfile("duplicate supported_group").into());
                     }
-                    let active_for_any = (versions.tls13
-                        && config
-                            .find_kx_group(canonical_group, ProtocolVersion::TLSv1_3)
-                            .is_some())
-                        || (versions.tls12
+                    // Enforce advertise-only named group policy BEFORE CryptoProvider lookup
+                    // so P-521 / obsolete Kyber etc. only enter supported_groups and never activate (R15).
+                    if is_advertise_only_named_group(canonical_group) {
+                        // Advertise-only: permitted in supported_groups, never active or share-generating.
+                    } else {
+                        let active_for_any = (versions.tls13
                             && config
-                                .find_kx_group(canonical_group, ProtocolVersion::TLSv1_2)
-                                .is_some());
-                    if active_for_any {
-                        active_groups.push(canonical_group);
-                    } else if !is_advertise_only_named_group(canonical_group) {
-                        return Err(DfmError::InvalidProfile("unsupported named group").into());
+                                .find_kx_group(canonical_group, ProtocolVersion::TLSv1_3)
+                                .is_some())
+                            || (versions.tls12
+                                && config
+                                    .find_kx_group(canonical_group, ProtocolVersion::TLSv1_2)
+                                    .is_some());
+                        if active_for_any {
+                            active_groups.push(canonical_group);
+                        } else {
+                            return Err(DfmError::InvalidProfile("unsupported named group").into());
+                        }
                     }
                 }
             }
@@ -737,9 +747,11 @@ pub(crate) fn validate_profile(
                             )
                             .into());
                         }
-                        if config
-                            .find_kx_group(canonical_group, ProtocolVersion::TLSv1_3)
-                            .is_none()
+                        if is_advertise_only_named_group(canonical_group)
+                            || !active_groups.contains(&canonical_group)
+                            || config
+                                .find_kx_group(canonical_group, ProtocolVersion::TLSv1_3)
+                                .is_none()
                         {
                             return Err(DfmError::InvalidProfile(
                                 "key_share group must be an active TLS 1.3 group",
@@ -899,6 +911,11 @@ pub(crate) fn start_initial_key_shares(
         .iter()
         .enumerate()
     {
+        if is_advertise_only_named_group(*group) {
+            return Err(
+                DfmError::InvalidProfile("advertise-only group cannot start key share").into(),
+            );
+        }
         let Some(skxg) = config.find_kx_group(*group, ProtocolVersion::TLSv1_3) else {
             return Err(DfmError::InvalidProfile("missing active TLS 1.3 kx group").into());
         };

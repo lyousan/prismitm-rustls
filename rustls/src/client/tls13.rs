@@ -130,10 +130,16 @@ pub(super) fn handle_server_hello(
         _ => None,
     };
 
-    // PRISMITM-DFM: Bind ServerHello key_share strictly to an active share actually sent in CH1/CH2 (R11).
+    // PRISMITM-DFM: Bind ServerHello key_share strictly to an active share actually sent in CH1/CH2 (R11, R15).
     let our_key_share = match our_key_shares {
         #[cfg(feature = "dfm")]
         OfferedKeyShares::Dfm(dfm_key_shares) => {
+            if crate::dfm::is_advertise_only_named_group(their_key_share.group) {
+                return Err(cx.common.send_fatal_alert(
+                    AlertDescription::IllegalParameter,
+                    PeerMisbehaved::WrongGroupForKeyShare,
+                ));
+            }
             let Some(matched) = dfm_key_shares
                 .into_iter()
                 .find(|akx| akx.group() == their_key_share.group)
@@ -582,6 +588,21 @@ impl State<ClientConnectionData> for ExpectEncryptedExtensions {
             HandshakeType::EncryptedExtensions,
             HandshakePayload::EncryptedExtensions
         )?;
+        // PRISMITM-DFM: Log only redacted EncryptedExtensions metadata when DfmProfile is active (R1).
+        #[cfg(feature = "dfm")]
+        if self.config.dfm_profile.is_some() {
+            debug!(
+                "TLS1.3 DFM encrypted extensions (has_server_name={}, has_alpn={}, has_ech_ack={}, unknown_count={})",
+                exts.server_name_ack.is_some(),
+                exts.selected_protocol.is_some(),
+                exts.encrypted_client_hello_ack
+                    .is_some(),
+                exts.unknown_extensions.len(),
+            );
+        } else {
+            debug!("TLS1.3 encrypted extensions: {exts:?}");
+        }
+        #[cfg(not(feature = "dfm"))]
         debug!("TLS1.3 encrypted extensions: {exts:?}");
         self.transcript.add_message(&m);
 
@@ -965,6 +986,27 @@ impl State<ClientConnectionData> for ExpectCertificateRequest {
             HandshakePayload::CertificateRequestTls13
         )?;
         self.transcript.add_message(&m);
+        // PRISMITM-DFM: Log only redacted CertificateRequest metadata when DfmProfile is active (R1).
+        #[cfg(feature = "dfm")]
+        if self.config.dfm_profile.is_some() {
+            debug!(
+                "Got DFM CertificateRequest (context_len={}, sigschemes={}, authorities={})",
+                certreq.context.0.len(),
+                certreq
+                    .extensions
+                    .signature_algorithms
+                    .as_ref()
+                    .map_or(0, Vec::len),
+                certreq
+                    .extensions
+                    .authority_names
+                    .as_ref()
+                    .map_or(0, Vec::len),
+            );
+        } else {
+            debug!("Got CertificateRequest {certreq:?}");
+        }
+        #[cfg(not(feature = "dfm"))]
         debug!("Got CertificateRequest {certreq:?}");
 
         // Fortunately the problems here in TLS1.2 and prior are corrected in
@@ -1261,6 +1303,17 @@ impl State<ClientConnectionData> for ExpectCertificateVerify<'_> {
             HandshakePayload::CertificateVerify
         )?;
 
+        // PRISMITM-DFM: Log only redacted server cert chain metadata when DfmProfile is active (R1).
+        #[cfg(feature = "dfm")]
+        if self.config.dfm_profile.is_some() {
+            trace!(
+                "Server cert chain (certs={})",
+                self.server_cert.cert_chain.len(),
+            );
+        } else {
+            trace!("Server cert is {:?}", self.server_cert.cert_chain);
+        }
+        #[cfg(not(feature = "dfm"))]
         trace!("Server cert is {:?}", self.server_cert.cert_chain);
 
         // 1. Verify the certificate chain.
