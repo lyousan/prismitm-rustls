@@ -680,6 +680,17 @@ impl State<ClientConnectionData> for ExpectEncryptedExtensions {
             exts.server_certificate_type.as_ref(),
         )?;
 
+        // PRISMITM-DFM: Negotiate RFC 8449 record_size_limit in TLS 1.3 EncryptedExtensions.
+        #[cfg(feature = "dfm")]
+        if let Some(dfm) = &cx.data.dfm_offered {
+            crate::dfm::engine::apply_peer_record_size_limit(
+                cx.common,
+                dfm.offered_record_size_limit,
+                exts.record_size_limit,
+                ProtocolVersion::TLSv1_3,
+            )?;
+        }
+
         let ech_retry_configs = match (cx.data.ech_status, &exts.encrypted_client_hello_ack) {
             // If we didn't offer ECH, or ECH was accepted, but the server sent an ECH encrypted
             // extension with retry configs, we must error.

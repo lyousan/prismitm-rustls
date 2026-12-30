@@ -2,6 +2,9 @@ use alloc::boxed::Box;
 use core::cmp::min;
 
 use crate::crypto::cipher::{InboundOpaqueMessage, MessageDecrypter, MessageEncrypter};
+// PRISMITM-DFM: Distinguish TLS 1.3 inner plaintext (content + ContentType + padding) from TLS 1.2 for RFC 8449 inbound checks.
+#[cfg(feature = "dfm")]
+use crate::enums::ProtocolVersion;
 use crate::error::Error;
 use crate::log::trace;
 use crate::msgs::message::{InboundPlainMessage, OutboundOpaqueMessage, OutboundPlainMessage};
@@ -33,6 +36,15 @@ pub(crate) struct RecordLayer {
     // should be swallowed by the caller.  This struct tracks the amount
     // of message size this is allowed for.
     trial_decryption_len: Option<usize>,
+
+    // PRISMITM-DFM: Negotiated RFC 8449 inbound protected-record plaintext limit
+    // (TLS 1.2: TLSPlaintext.fragment; TLS 1.3: TLSInnerPlaintext incl. ContentType & padding).
+    #[cfg(feature = "dfm")]
+    inbound_record_size_limit: Option<usize>,
+    // PRISMITM-DFM: Maximum protected-record plaintext length already decrypted on this connection
+    // (enables checking TLS 1.3 EncryptedExtensions itself once ext 28 negotiation is confirmed).
+    #[cfg(feature = "dfm")]
+    max_decrypted_record_len: usize,
 }
 
 impl RecordLayer {
@@ -48,6 +60,11 @@ impl RecordLayer {
             encrypt_state: DirectionState::Invalid,
             decrypt_state: DirectionState::Invalid,
             trial_decryption_len: None,
+            // PRISMITM-DFM: Inbound RFC 8449 limit starts unset until peer confirms negotiation.
+            #[cfg(feature = "dfm")]
+            inbound_record_size_limit: None,
+            #[cfg(feature = "dfm")]
+            max_decrypted_record_len: 0,
         }
     }
 
@@ -83,6 +100,37 @@ impl RecordLayer {
             .decrypt(encr, self.read_seq)
         {
             Ok(plaintext) => {
+                // PRISMITM-DFM: Track and enforce RFC 8449 §4 inbound protected-record size limit.
+                #[cfg(feature = "dfm")]
+                {
+                    let record_plaintext_len = if plaintext.version == ProtocolVersion::TLSv1_3 {
+                        let min_inner = plaintext
+                            .payload
+                            .len()
+                            .saturating_add(1);
+                        if self.encrypt_state == DirectionState::Active {
+                            let tag_len = self
+                                .message_encrypter
+                                .encrypted_payload_len(0)
+                                .saturating_sub(1);
+                            encrypted_len
+                                .saturating_sub(tag_len)
+                                .max(min_inner)
+                        } else {
+                            min_inner
+                        }
+                    } else {
+                        plaintext.payload.len()
+                    };
+                    if record_plaintext_len > self.max_decrypted_record_len {
+                        self.max_decrypted_record_len = record_plaintext_len;
+                    }
+                    if let Some(limit) = self.inbound_record_size_limit {
+                        if record_plaintext_len > limit {
+                            return Err(Error::PeerSentOversizedRecord);
+                        }
+                    }
+                }
                 self.read_seq += 1;
                 if !self.has_decrypted {
                     self.has_decrypted = true;
@@ -186,6 +234,17 @@ impl RecordLayer {
 
     pub(crate) fn finish_trial_decryption(&mut self) {
         self.trial_decryption_len = None;
+    }
+
+    // PRISMITM-DFM: Activate RFC 8449 §4 inbound protected-record limit once server confirms
+    // negotiation, rejecting if an already-decrypted protected record (e.g. TLS 1.3 EE) violated it.
+    #[cfg(feature = "dfm")]
+    pub(crate) fn set_inbound_record_size_limit(&mut self, limit: usize) -> Result<(), Error> {
+        if self.max_decrypted_record_len > limit {
+            return Err(Error::PeerSentOversizedRecord);
+        }
+        self.inbound_record_size_limit = Some(limit);
+        Ok(())
     }
 
     pub(crate) fn next_pre_encrypt_action(&self) -> PreEncryptAction {

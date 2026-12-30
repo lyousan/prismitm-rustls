@@ -19,6 +19,7 @@ pub use profile::{
     DfmKeyShareEntry, DfmNamedGroupEntry, DfmProfile, DfmRawExtension, DfmSessionIdMode,
     DfmSignatureSchemeEntry, DfmVersionEntry, GREASE_VALUES, MAX_ECH_GREASE_ENC_LEN,
     MAX_ECH_GREASE_PAYLOAD_LEN, MAX_GREASE_EXTENSION_PAYLOAD_LEN, MAX_RAW_EXTENSION_LEN,
+    MAX_RECORD_SIZE_LIMIT_TLS12, MAX_RECORD_SIZE_LIMIT_TLS13, MIN_RECORD_SIZE_LIMIT,
     is_advertise_only_cipher_suite, is_advertise_only_named_group,
     is_advertise_only_signature_scheme, is_disallowed_raw_extension, is_grease,
 };

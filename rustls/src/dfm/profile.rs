@@ -32,6 +32,16 @@ pub const MAX_ECH_GREASE_PAYLOAD_LEN: u16 = 512;
 /// Hard encapsulated key length limit for synthetic ECH GREASE `enc` fields.
 pub const MAX_ECH_GREASE_ENC_LEN: u16 = 128;
 
+/// Minimum valid RFC 8449 `record_size_limit` value in octets.
+pub const MIN_RECORD_SIZE_LIMIT: u16 = 64;
+
+/// Maximum RFC 8449 `record_size_limit` value for TLS 1.2 (`2^14` octets).
+pub const MAX_RECORD_SIZE_LIMIT_TLS12: u16 = 16384;
+
+/// Maximum RFC 8449 `record_size_limit` value for TLS 1.3 (`2^14 + 1` octets,
+/// including the 1-byte `TLSInnerPlaintext` content type).
+pub const MAX_RECORD_SIZE_LIMIT_TLS13: u16 = 16385;
+
 /// Returns `true` if `value` is one of the 16 RFC 8701 GREASE codepoints.
 #[inline]
 pub const fn is_grease(value: u16) -> bool {
@@ -164,6 +174,9 @@ pub fn is_disallowed_raw_extension(typ: u16) -> bool {
     }
     matches!(
         typ,
+        // ponytail: RFC 9345 `delegated_credential` (ext 34) is intentionally deferred
+        // out of #16; keep it disallowed for Raw passthrough and fail-closed on any
+        // SH/EE echo until a future ADR explicitly scopes delegated credential verification.
         0..=63 // IANA assigned & reserved block (17, 22, 24..=26, 28..=34, 36..=40, 46, 52..=56, 59..=63)
             | 13172 // 0x3374 next_protocol_negotiation
             | 17513 // 0x4469 application_settings_old (ALPS L2 forward slot)
@@ -312,7 +325,14 @@ pub enum DfmExtensionTemplate {
     ExtendedMasterSecret,
     /// Extension `27` (`compress_certificate`, RFC 8879) — L2 forward slot.
     CompressCertificate(Vec<CertificateCompressionAlgorithm>),
-    /// Extension `28` (`record_size_limit`, RFC 8449) — L2 forward slot.
+    /// Extension `28` (`record_size_limit`, RFC 8449).
+    ///
+    /// Validated against `>= 64` and the offered protocol ceiling (`16385` when
+    /// TLS 1.3 is offered, `16384` for pure TLS 1.2). Negotiated in TLS 1.3
+    /// `EncryptedExtensions` or TLS 1.2 `ServerHello`.
+    ///
+    /// ponytail: RFC 9345 `delegated_credential` (ext 34) is intentionally omitted
+    /// and deferred out of #16; upgrade only under an explicit future ADR.
     RecordSizeLimit(u16),
     /// Extension `35` (`session_ticket`, empty 0-byte advertise-only slot).
     ///
@@ -398,6 +418,8 @@ pub enum DfmError {
     InvalidProfile(&'static str),
     /// TLS 1.3 `ServerHello` did not echo the client's `legacy_session_id`.
     ServerHelloSessionIdMismatch,
+    /// Peer echoed an invalid RFC 8449 `record_size_limit` value (`< 64`).
+    InvalidRecordSizeLimit(u16),
 }
 
 impl fmt::Display for DfmError {
@@ -444,6 +466,12 @@ impl fmt::Display for DfmError {
             Self::InvalidProfile(reason) => write!(f, "invalid DFM profile: {reason}"),
             Self::ServerHelloSessionIdMismatch => {
                 f.write_str("TLS 1.3 ServerHello legacy_session_id_echo mismatch")
+            }
+            Self::InvalidRecordSizeLimit(limit) => {
+                write!(
+                    f,
+                    "peer sent invalid RFC 8449 record_size_limit {limit} (< 64)"
+                )
             }
         }
     }

@@ -835,6 +835,8 @@ fn sample_server_hello_payload() -> ServerHelloPayload {
             encrypted_client_hello_ack: Some(ServerEncryptedClientHello {
                 retry_configs: vec![],
             }),
+            // PRISMITM-DFM: Exercise RFC 8449 record_size_limit round-trip/truncation decoding.
+            record_size_limit: Some(16385),
             extended_master_secret_ack: Some(()),
             certificate_status_request_ack: Some(()),
             selected_version: Some(ProtocolVersion::TLSv1_2),

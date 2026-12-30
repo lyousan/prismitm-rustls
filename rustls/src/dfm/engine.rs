@@ -12,17 +12,19 @@ use super::profile::{
     DfmAlpsSpec, DfmCipherSuiteEntry, DfmEchGreaseSpec, DfmError, DfmExtensionTemplate,
     DfmKeyShareEntry, DfmNamedGroupEntry, DfmProfile, DfmSignatureSchemeEntry, DfmVersionEntry,
     GREASE_VALUES, MAX_ECH_GREASE_ENC_LEN, MAX_ECH_GREASE_PAYLOAD_LEN,
-    MAX_GREASE_EXTENSION_PAYLOAD_LEN, MAX_RAW_EXTENSION_LEN, is_advertise_only_cipher_suite,
+    MAX_GREASE_EXTENSION_PAYLOAD_LEN, MAX_RAW_EXTENSION_LEN, MAX_RECORD_SIZE_LIMIT_TLS12,
+    MAX_RECORD_SIZE_LIMIT_TLS13, MIN_RECORD_SIZE_LIMIT, is_advertise_only_cipher_suite,
     is_advertise_only_named_group, is_advertise_only_signature_scheme, is_disallowed_raw_extension,
     is_grease,
 };
 use crate::client::ClientConfig;
-use crate::common_state::{KxState, Protocol};
+use crate::common_state::{CommonState, KxState, Protocol};
 use crate::crypto::{ActiveKeyExchange, KeyExchangeAlgorithm, SecureRandom};
 use crate::enums::{
-    CertificateCompressionAlgorithm, CipherSuite, ProtocolVersion, SignatureScheme,
+    AlertDescription, CertificateCompressionAlgorithm, CipherSuite, ProtocolVersion,
+    SignatureScheme,
 };
-use crate::error::Error;
+use crate::error::{Error, PeerMisbehaved};
 use crate::msgs::base::{NonEmpty, PayloadU16};
 use crate::msgs::codec::Codec;
 use crate::msgs::enums::{ECPointFormat, ExtensionType, NamedGroup};
@@ -144,6 +146,7 @@ pub(crate) struct DfmOfferedSnapshot {
     pub(crate) active_sig_schemes: Vec<SignatureScheme>,
     pub(crate) cert_compression_algs: Vec<CertificateCompressionAlgorithm>,
     pub(crate) alps: Option<DfmOfferedAlps>,
+    pub(crate) offered_record_size_limit: Option<u16>,
 }
 
 /// Validated metadata extracted from a [`DfmProfile`] against a [`ClientConfig`].
@@ -157,6 +160,7 @@ pub(crate) struct ValidatedDfmPlan {
     pub(crate) key_share_grease_slots: Vec<usize>,
     pub(crate) offered_cert_compression_algs: Vec<CertificateCompressionAlgorithm>,
     pub(crate) offered_alps: Option<DfmOfferedAlps>,
+    pub(crate) offered_record_size_limit: Option<u16>,
     pub(crate) offered_renegotiation_scsv: bool,
 }
 
@@ -380,6 +384,7 @@ pub(crate) fn validate_profile(
     let mut key_shares_entry: Option<&[DfmKeyShareEntry]> = None;
     let mut cert_comp_entry: Option<&[CertificateCompressionAlgorithm]> = None;
     let mut alps_entry: Option<&DfmAlpsSpec> = None;
+    let mut record_size_limit_entry: Option<u16> = None;
 
     for ext in &profile.extensions {
         match ext {
@@ -442,8 +447,11 @@ pub(crate) fn validate_profile(
                         )
                         .into());
                     }
-                    DfmExtensionTemplate::RecordSizeLimit(limit) if *limit < 64 => {
-                        return Err(DfmError::InvalidProfile("record_size_limit < 64").into());
+                    DfmExtensionTemplate::RecordSizeLimit(limit) => {
+                        if *limit < MIN_RECORD_SIZE_LIMIT {
+                            return Err(DfmError::InvalidProfile("record_size_limit < 64").into());
+                        }
+                        record_size_limit_entry = Some(*limit);
                     }
                     DfmExtensionTemplate::Alps(spec) => {
                         if alps_entry.is_some() {
@@ -562,6 +570,24 @@ pub(crate) fn validate_profile(
             tls12: true,
         }
     };
+
+    // 2b. Validate RFC 8449 record_size_limit against offered protocol versions & transport.
+    if let Some(limit) = record_size_limit_entry {
+        if protocol == Protocol::Quic {
+            return Err(DfmError::InvalidProfile("record_size_limit disallowed in QUIC").into());
+        }
+        let max_limit = if versions.tls13 {
+            MAX_RECORD_SIZE_LIMIT_TLS13
+        } else {
+            MAX_RECORD_SIZE_LIMIT_TLS12
+        };
+        if limit > max_limit {
+            return Err(DfmError::InvalidProfile(
+                "record_size_limit exceeds protocol version maximum",
+            )
+            .into());
+        }
+    }
 
     // 3. Validate cipher suites (exact order, advertise-only, and C-06 >= 1 active suite).
     if profile.cipher_suites.is_empty() || profile.cipher_suites.len() > 32767 {
@@ -923,6 +949,7 @@ pub(crate) fn validate_profile(
         key_share_grease_slots,
         offered_cert_compression_algs,
         offered_alps,
+        offered_record_size_limit: record_size_limit_entry,
         offered_renegotiation_scsv,
     })
 }
@@ -1155,8 +1182,8 @@ pub(crate) fn build_client_hello(
             DfmExtensionTemplate::RecordSizeLimit(limit) => {
                 let mut body = Vec::with_capacity(2);
                 limit.encode(&mut body);
-                // L2 forward slot: not in sent_extensions in L1 (SH/EE echo rejected until #16).
-                encoded_exts.push((28u16, body));
+                encoded_exts.push((u16::from(ExtensionType::RecordSizeLimit), body));
+                sent_extensions.push(ExtensionType::RecordSizeLimit);
             }
             DfmExtensionTemplate::EmptySessionTicket => {
                 // Strictly empty 0-byte advertise-only slot; never resumes & never in sent_extensions.
@@ -1417,6 +1444,7 @@ pub(crate) fn build_client_hello(
         active_sig_schemes: plan.active_sig_schemes,
         cert_compression_algs: plan.offered_cert_compression_algs,
         alps: plan.offered_alps,
+        offered_record_size_limit: plan.offered_record_size_limit,
     };
 
     Ok(BuiltDfmClientHello {
@@ -1463,7 +1491,7 @@ fn static_extension_id(ext: &DfmExtensionTemplate) -> u16 {
         DfmExtensionTemplate::CompressCertificate(_) => {
             u16::from(ExtensionType::CompressCertificate)
         }
-        DfmExtensionTemplate::RecordSizeLimit(_) => 28,
+        DfmExtensionTemplate::RecordSizeLimit(_) => u16::from(ExtensionType::RecordSizeLimit),
         DfmExtensionTemplate::EmptySessionTicket => u16::from(ExtensionType::SessionTicket),
         DfmExtensionTemplate::SupportedVersions(_) => u16::from(ExtensionType::SupportedVersions),
         DfmExtensionTemplate::Cookie => u16::from(ExtensionType::Cookie),
@@ -1477,4 +1505,61 @@ fn static_extension_id(ext: &DfmExtensionTemplate) -> u16 {
         DfmExtensionTemplate::Raw(raw) => raw.typ,
         DfmExtensionTemplate::Grease { .. } => unreachable!("GREASE handled separately"),
     }
+}
+
+/// Validates and applies a peer-echoed RFC 8449 `record_size_limit` extension
+/// (TLS 1.3 `EncryptedExtensions` or TLS 1.2 `ServerHello`).
+pub(crate) fn apply_peer_record_size_limit(
+    common: &mut CommonState,
+    offered_limit: Option<u16>,
+    peer_limit: Option<u16>,
+    version: ProtocolVersion,
+) -> Result<(), Error> {
+    let Some(peer_limit) = peer_limit else {
+        return Ok(());
+    };
+    let Some(offered_limit) = offered_limit else {
+        return Err(common.send_fatal_alert(
+            AlertDescription::UnsupportedExtension,
+            if version == ProtocolVersion::TLSv1_3 {
+                PeerMisbehaved::UnsolicitedEncryptedExtension
+            } else {
+                PeerMisbehaved::UnsolicitedServerHelloExtension
+            },
+        ));
+    };
+
+    if peer_limit < MIN_RECORD_SIZE_LIMIT {
+        return Err(common.send_fatal_alert(
+            AlertDescription::IllegalParameter,
+            DfmError::InvalidRecordSizeLimit(peer_limit),
+        ));
+    }
+
+    let (outbound_max_payload, inbound_max_record) = match version {
+        ProtocolVersion::TLSv1_3 => {
+            let effective_peer = peer_limit.min(MAX_RECORD_SIZE_LIMIT_TLS13);
+            // RFC 8449 §4: TLS 1.3 limit covers TLSInnerPlaintext (content + 1B ContentType + padding).
+            let outbound_payload = usize::from(effective_peer - 1);
+            let inbound_limit = usize::from(offered_limit.min(MAX_RECORD_SIZE_LIMIT_TLS13));
+            (outbound_payload, inbound_limit)
+        }
+        ProtocolVersion::TLSv1_2 => {
+            let effective_peer = peer_limit.min(MAX_RECORD_SIZE_LIMIT_TLS12);
+            // RFC 8449 §4: TLS 1.2 limit covers TLSPlaintext.fragment.
+            let outbound_payload = usize::from(effective_peer);
+            let inbound_limit = usize::from(offered_limit.min(MAX_RECORD_SIZE_LIMIT_TLS12));
+            (outbound_payload, inbound_limit)
+        }
+        _ => return Ok(()),
+    };
+
+    common.clamp_outbound_record_payload_limit(outbound_max_payload);
+    if let Err(err) = common
+        .record_layer
+        .set_inbound_record_size_limit(inbound_max_record)
+    {
+        return Err(common.send_fatal_alert(AlertDescription::RecordOverflow, err));
+    }
+    Ok(())
 }

@@ -1263,6 +1263,10 @@ extension_struct! {
         /// Encrypted inner client hello response (draft-ietf-tls-esni)
         ExtensionType::EncryptedClientHello =>
             pub(crate) encrypted_client_hello_ack: Option<ServerEncryptedClientHello>,
+
+        // PRISMITM-DFM: Record size limit (RFC 8449).
+        ExtensionType::RecordSizeLimit =>
+            pub(crate) record_size_limit: Option<u16>,
     } + {
         pub(crate) unknown_extensions: BTreeSet<u16>,
     }
@@ -1288,6 +1292,8 @@ impl ServerExtensions<'_> {
             early_data_ack,
             ticket_request,
             encrypted_client_hello_ack,
+            // PRISMITM-DFM: Preserve RFC 8449 record_size_limit in into_owned.
+            record_size_limit,
             unknown_extensions,
         } = self;
         ServerExtensions {
@@ -1308,6 +1314,7 @@ impl ServerExtensions<'_> {
             early_data_ack,
             ticket_request,
             encrypted_client_hello_ack,
+            record_size_limit,
             unknown_extensions,
         }
     }
