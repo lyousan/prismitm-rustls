@@ -60,10 +60,15 @@ hashbrown = { version = "0.15", default-features = false, features = ["default-h
 hex = "0.4"
 hickory-resolver = { version = "0.26", features = ["https-aws-lc-rs", "webpki-roots"] }
 hmac = "0.12"
-hpke-rs = "0.6"
-hpke-rs-crypto = "0.6"
-hpke-rs-rust-crypto = "0.6"
+# PRISMITM-DFM: Bump example-only hpke-rs from 0.6 to 0.7 (libcrux-sha3 0.0.10,
+# hax-lib ^0.3.7) to resolve the workspace Cargo.lock conflict with
+# libcrux-ml-kem 0.0.13 (core-models 0.0.7 -> hax-lib ^0.3.7 vs 0.6.1's =0.3.6).
+hpke-rs = "0.7"
+hpke-rs-crypto = "0.7"
+hpke-rs-rust-crypto = "0.7"
 itertools = "0.14"
+# PRISMITM-DFM: Pure-Rust ML-KEM-768 implementation selected in ADR-0026.
+libcrux-ml-kem = { version = "0.0.13", default-features = false, features = ["mlkem768"] }
 log = { version = "0.4.8" }
 macro_rules_attribute = "0.2"
 mio = { version = "1", features = ["net", "os-poll"] }

@@ -21,6 +21,8 @@ aws-lc-rs = ["aws_lc_rs"] # Alias because Cargo features commonly use `-`
 aws_lc_rs = ["dep:aws-lc-rs", "webpki/aws-lc-rs", "aws-lc-rs/aws-lc-sys", "aws-lc-rs/prebuilt-nasm"]
 brotli = ["dep:brotli", "dep:brotli-decompressor", "std"]
 custom-provider = []
+# PRISMITM-DFM: Pure-Rust hybrid CryptoProvider (ring + libcrux-ml-kem 0.0.13, zero aws-lc-rs / CMake; requires Rust 1.88+).
+dfm = ["ring", "dep:libcrux-ml-kem"]
 fips = ["aws_lc_rs", "aws-lc-rs?/fips", "webpki/aws-lc-rs-fips"]
 logging = ["log"]
 prefer-post-quantum = ["aws_lc_rs"]
@@ -28,6 +30,8 @@ read_buf = ["rustversion", "std"]
 ring = ["dep:ring", "webpki/ring"]
 std = ["webpki/std", "pki-types/std", "once_cell/std"]
 tls12 = []
+# PRISMITM-DFM: Optional Tokio async TLS stream driver adapted from tokio-rustls 0.26.5.
+tokio = ["std", "dep:tokio"]
 zlib = ["dep:zlib-rs"]
 
 [build-dependencies]
@@ -38,11 +42,17 @@ aws-lc-rs = { workspace = true, optional = true }
 brotli = { workspace = true, optional = true }
 brotli-decompressor = { workspace = true, optional = true }
 hashbrown = { workspace = true, optional = true }
+# PRISMITM-DFM: Pure-Rust ML-KEM-768 for X25519MLKEM768 hybrid key exchange.
+libcrux-ml-kem = { workspace = true, optional = true }
 log = { workspace = true, optional = true }
 # only required for no-std
 once_cell = { workspace = true }
 ring = { workspace = true, optional = true }
 subtle = { workspace = true }
+# PRISMITM-DFM: Optional Tokio I/O traits only (no runtime/net features pulled into library).
+# Compatible with Rust 1.71 when resolved to tokio <= 1.53.x (workspace Cargo.lock pins 1.53.1);
+# tokio >= 1.54 requires Rust 1.85+.
+tokio = { version = "1.34", default-features = false, optional = true }
 webpki = { workspace = true }
 pki-types = { workspace = true }
 zeroize = { workspace = true }
@@ -61,6 +71,8 @@ rustls-test = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 time = { workspace = true }
+# PRISMITM-DFM: Tokio runtime/net/io-util/time for offline async integration tests.
+tokio = { workspace = true, features = ["time"] }
 webpki-roots = { workspace = true }
 x509-parser = { workspace = true }
 
@@ -110,6 +122,12 @@ path = "tests/runners/server_cert_verifier.rs"
 [[test]]
 name = "unbuffered"
 path = "tests/runners/unbuffered.rs"
+
+# PRISMITM-DFM: Offline integration tests for the optional Tokio async TLS driver.
+[[test]]
+name = "dfm_tokio"
+path = "tests/dfm_tokio.rs"
+required-features = ["tokio", "ring"]
 
 [package.metadata.docs.rs]
 # all non-default features except fips (cannot build on docs.rs environment)

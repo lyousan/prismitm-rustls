@@ -25,6 +25,16 @@
 //! dependency on aws-lc-rs.
 //!
 //! Rustls requires Rust 1.71 or later. It has an optional dependency on zlib-rs which requires 1.75 or later.
+// PRISMITM-DFM: Document fork optional feature MSRVs and root workspace lockfile boundary (source for `./admin/pull-readme`).
+//!
+//! In this fork, the optional `dfm` feature (`libcrux-ml-kem 0.0.13`) requires Rust 1.88 or later.
+//! The optional `tokio` feature (`tokio >= 1.34`) builds on Rust 1.71 with a 1.71-compatible `tokio`
+//! release (such as `1.53.1`; `tokio >= 1.54` requires Rust 1.85 or later). Downstream consumers that
+//! do not enable `dfm` retain Rust 1.71 (excluding `zlib`) and Rust 1.75 (with `zlib`) compatibility
+//! when resolving `zeroize 1.8.x` and `tokio <= 1.53.x` (verified by `admin/msrv-check`). In the root
+//! workspace `Cargo.lock`, example `provider-example` (`hpke-rs 0.7.0` -> `hpke-rs-libcrux` ->
+//! `libcrux-ecdh 0.0.8` -> `tls_codec 0.5.0`) locks `zeroize 1.9.2` (edition 2024 / Rust 1.85), while
+//! the production `dfm` graph (`libcrux-ml-kem 0.0.13`) does not enable `tls_codec`.
 //!
 //! [ring-target-platforms]: https://github.com/briansmith/ring/blob/2e8363b433fa3b3962c877d9ed2e9145612f3160/include/ring-core/target.h#L18-L64
 //! [`crypto::CryptoProvider`]: crate::crypto::CryptoProvider
@@ -434,6 +444,9 @@ pub mod compress;
 mod conn;
 /// Crypto provider interface.
 pub mod crypto;
+// PRISMITM-DFM: Pure-Rust hybrid CryptoProvider and DFM extensions (ADR-0026).
+#[cfg(feature = "dfm")]
+pub mod dfm;
 mod error;
 mod hash_hs;
 #[cfg(any(feature = "std", feature = "hashbrown"))]
@@ -445,6 +458,10 @@ mod stream;
 #[cfg(feature = "tls12")]
 mod tls12;
 mod tls13;
+// PRISMITM-DFM: Optional Tokio async TLS driver adapted from tokio-rustls 0.26.5 (ADR-0026).
+#[cfg(feature = "tokio")]
+#[path = "dfm/tokio/mod.rs"]
+pub mod tokio;
 mod vecbuf;
 mod verify;
 #[cfg(test)]

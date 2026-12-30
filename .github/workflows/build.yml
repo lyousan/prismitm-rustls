@@ -98,8 +98,9 @@ jobs:
         env:
           RUST_BACKTRACE: 1
 
+      # PRISMITM-DFM: Exclude `tokio` (which enables `std`) so the no-std check covers `dfm` without re-enabling `std`.
       - name: cargo build (debug; no-std)
-        run: cargo build --locked --lib -p rustls $(admin/all-features-except std,brotli,read_buf rustls)
+        run: cargo build --locked --lib -p rustls $(admin/all-features-except std,brotli,read_buf,tokio rustls)
 
       - name: cargo build (debug; rustls-provider-example)
         run: cargo build --locked -p rustls-provider-example
@@ -132,12 +133,31 @@ jobs:
         with:
           toolchain: "1.71"
 
-      # zlib-rs is optional and requires a later MSRV
-      - run: cargo check --locked --lib $(admin/all-features-except zlib rustls) -p rustls
+      # PRISMITM-DFM: Verify locked Rust 1.71 compatibility for all `rustls` features
+      # except `zlib` and `dfm` (including `tokio`) via the standalone downstream crate
+      # `admin/msrv-check` (independent v3 `Cargo.lock` with `zeroize 1.8.2` and `tokio 1.53.1`,
+      # isolated from the root workspace `Cargo.lock` where example `provider-example ->
+      # hpke-rs 0.7.0 -> hpke-rs-libcrux -> libcrux-ecdh 0.0.8 -> tls_codec 0.5.0` pins
+      # `zeroize 1.9.2` / edition 2024).
+      - run: cargo check --manifest-path admin/msrv-check/Cargo.toml --locked --no-default-features --features msrv-1-71
 
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.75"
+
+      # PRISMITM-DFM: Verify locked Rust 1.75 compatibility for all `rustls` features
+      # except `dfm` (including `zlib` and `tokio`) via `admin/msrv-check`.
+      - run: cargo check --manifest-path admin/msrv-check/Cargo.toml --locked --no-default-features --features msrv-1-75
+
+      # PRISMITM-DFM: `dfm` (`libcrux-ml-kem 0.0.13`) requires Rust 1.88. Verify locked
+      # root workspace MSRV at 1.88 for `dfm`, `dfm,tokio`, and `--all-features`.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.88"
+
+      - run: cargo check --locked --lib --no-default-features --features dfm -p rustls
+
+      - run: cargo check --locked --lib --no-default-features --features dfm,tokio -p rustls
 
       - run: cargo check --locked --lib --all-features -p rustls
 

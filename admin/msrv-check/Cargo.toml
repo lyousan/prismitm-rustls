@@ -1,0 +1,42 @@
+# PRISMITM-DFM: Standalone downstream crate for locked Rust 1.71 / 1.75 MSRV checks
+# against the local `rustls` crate, isolated from the root workspace `Cargo.lock`
+# where example `provider-example -> hpke-rs 0.7.0 -> hpke-rs-libcrux ->
+# libcrux-ecdh 0.0.8 -> tls_codec 0.5.0` pins `zeroize 1.9.2` (edition 2024 / Rust 1.85).
+
+[package]
+name = "rustls-msrv-check"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Prevent this helper crate from interfering with the root workspace's 12 members.
+[workspace]
+members = ["."]
+
+[features]
+# Matches `admin/all-features-except zlib,dfm rustls` (all upstream 1.71 features + `tokio`).
+msrv-1-71 = [
+  "rustls/aws-lc-rs",
+  "rustls/aws_lc_rs",
+  "rustls/brotli",
+  "rustls/custom-provider",
+  "rustls/fips",
+  "rustls/hashbrown",
+  "rustls/log",
+  "rustls/logging",
+  "rustls/prefer-post-quantum",
+  "rustls/read_buf",
+  "rustls/ring",
+  "rustls/rustversion",
+  "rustls/std",
+  "rustls/tls12",
+  "rustls/tokio",
+]
+# Matches `admin/all-features-except dfm rustls` (all upstream 1.75 features + `tokio`).
+msrv-1-75 = [
+  "msrv-1-71",
+  "rustls/zlib",
+]
+
+[dependencies]
+rustls = { path = "../../rustls", default-features = false }
