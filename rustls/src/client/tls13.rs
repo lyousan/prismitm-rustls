@@ -65,6 +65,13 @@ static DISALLOWED_TLS13_EXTS: &[ExtensionType] = &[
     ExtensionType::ExtendedMasterSecret,
 ];
 
+// PRISMITM-DFM: Type-safe representation of offered TLS 1.3 key share(s) without expect/unwrap (R11).
+pub(super) enum OfferedKeyShares {
+    Single(Box<dyn ActiveKeyExchange>),
+    #[cfg(feature = "dfm")]
+    Dfm(Vec<Box<dyn ActiveKeyExchange>>),
+}
+
 /// `early_data_key_schedule` is `Some` if we sent the
 /// "early_data" extension to the server.
 pub(super) fn handle_server_hello(
@@ -74,12 +81,27 @@ pub(super) fn handle_server_hello(
     suite: &'static Tls13CipherSuite,
     mut transcript: HandshakeHash,
     early_data_key_schedule: Option<KeyScheduleEarly>,
-    our_key_share: Box<dyn ActiveKeyExchange>,
+    // PRISMITM-DFM: Accepts single non-DFM key share or DFM multi-share list (R11).
+    our_key_shares: OfferedKeyShares,
     server_hello_msg: &Message<'_>,
     ech_state: Option<EchState>,
     input: ClientHelloInput,
 ) -> hs::NextStateOrError<'static> {
-    validate_server_hello(cx.common, server_hello)?;
+    // PRISMITM-DFM: Scope unknown_extensions rejection strictly to active DfmProfile connections (R10).
+    #[cfg(feature = "dfm")]
+    let dfm_active = input.config.dfm_profile.is_some();
+    #[cfg(not(feature = "dfm"))]
+    let dfm_active = false;
+    validate_server_hello(cx.common, server_hello, dfm_active)?;
+
+    // PRISMITM-DFM: Enforce RFC 8446 §4.1.3 legacy_session_id_echo check in DFM mode.
+    #[cfg(feature = "dfm")]
+    if input.config.dfm_profile.is_some() && server_hello.session_id != input.session_id {
+        return Err(cx.common.send_fatal_alert(
+            AlertDescription::IllegalParameter,
+            Error::Dfm(crate::dfm::DfmError::ServerHelloSessionIdMismatch),
+        ));
+    }
 
     let their_key_share = server_hello
         .key_share
@@ -108,13 +130,45 @@ pub(super) fn handle_server_hello(
         _ => None,
     };
 
-    let our_key_share = KeyExchangeChoice::new(&config, cx, our_key_share, their_key_share)
-        .map_err(|_| {
-            cx.common.send_fatal_alert(
-                AlertDescription::IllegalParameter,
-                PeerMisbehaved::WrongGroupForKeyShare,
-            )
-        })?;
+    // PRISMITM-DFM: Bind ServerHello key_share strictly to an active share actually sent in CH1/CH2 (R11, R15).
+    let our_key_share = match our_key_shares {
+        #[cfg(feature = "dfm")]
+        OfferedKeyShares::Dfm(dfm_key_shares) => {
+            if crate::dfm::is_advertise_only_named_group(their_key_share.group) {
+                return Err(cx.common.send_fatal_alert(
+                    AlertDescription::IllegalParameter,
+                    PeerMisbehaved::WrongGroupForKeyShare,
+                ));
+            }
+            let Some(matched) = dfm_key_shares
+                .into_iter()
+                .find(|akx| akx.group() == their_key_share.group)
+            else {
+                return Err(cx.common.send_fatal_alert(
+                    AlertDescription::IllegalParameter,
+                    PeerMisbehaved::WrongGroupForKeyShare,
+                ));
+            };
+            let Some(actual_skxg) =
+                config.find_kx_group(their_key_share.group, ProtocolVersion::TLSv1_3)
+            else {
+                return Err(cx.common.send_fatal_alert(
+                    AlertDescription::IllegalParameter,
+                    PeerMisbehaved::WrongGroupForKeyShare,
+                ));
+            };
+            cx.common.kx_state = KxState::Start(actual_skxg);
+            KeyExchangeChoice::Whole(matched)
+        }
+        OfferedKeyShares::Single(our_key_share) => {
+            KeyExchangeChoice::new(&config, cx, our_key_share, their_key_share).map_err(|_| {
+                cx.common.send_fatal_alert(
+                    AlertDescription::IllegalParameter,
+                    PeerMisbehaved::WrongGroupForKeyShare,
+                )
+            })?
+        }
+    };
 
     let key_schedule_pre_handshake = match (server_hello.preshared_key, early_data_key_schedule) {
         (Some(selected_psk), Some(early_key_schedule)) => {
@@ -215,10 +269,17 @@ pub(super) fn handle_server_hello(
     }
 
     // Remember what KX group the server liked for next time.
-    config
-        .resumption
-        .store
-        .set_kx_hint(server_name.clone(), their_key_share.group);
+    // PRISMITM-DFM: Keep DFM connections stateless across handshakes.
+    #[cfg(feature = "dfm")]
+    let skip_kx_hint = config.dfm_profile.is_some();
+    #[cfg(not(feature = "dfm"))]
+    let skip_kx_hint = false;
+    if !skip_kx_hint {
+        config
+            .resumption
+            .store
+            .set_kx_hint(server_name.clone(), their_key_share.group);
+    }
 
     // If we change keying when a subsequent handshake message is being joined,
     // the two halves will have different record layer protections.  Disallow this.
@@ -295,8 +356,17 @@ impl KeyExchangeChoice {
 fn validate_server_hello(
     common: &mut CommonState,
     server_hello: &ServerHelloPayload,
+    // PRISMITM-DFM: Scope unknown_extensions rejection strictly to active DfmProfile connections (R10).
+    dfm_active: bool,
 ) -> Result<(), Error> {
-    if !server_hello.only_contains(ALLOWED_PLAINTEXT_EXTS) {
+    // PRISMITM-DFM: Reject unknown extensions in TLS 1.3 ServerHello only when DfmProfile is active
+    // so non-DFM (feature disabled or dfm_profile = None) behavior stays identical to upstream rustls (R10).
+    if !server_hello.only_contains(ALLOWED_PLAINTEXT_EXTS)
+        || (dfm_active
+            && !server_hello
+                .unknown_extensions
+                .is_empty())
+    {
         return Err(common.send_fatal_alert(
             AlertDescription::UnsupportedExtension,
             PeerMisbehaved::UnexpectedCleartextExtension,
@@ -453,6 +523,8 @@ fn validate_encrypted_extensions(
     common: &mut CommonState,
     hello: &ClientHelloDetails,
     exts: &ServerExtensions<'_>,
+    // PRISMITM-DFM: Enforce RFC 8446 §4.2/§4.3.1 EE extension context when DfmProfile is active (R7).
+    dfm_active: bool,
 ) -> Result<(), Error> {
     if hello.server_sent_unsolicited_extensions(exts, &[]) {
         return Err(common.send_fatal_alert(
@@ -466,6 +538,26 @@ fn validate_encrypted_extensions(
             AlertDescription::UnsupportedExtension,
             PeerMisbehaved::DisallowedEncryptedExtension,
         ));
+    }
+
+    // PRISMITM-DFM: In DFM mode, block CH/CT-only extensions in TLS 1.3 EE (status_request(5)
+    // and any unknown extension other than RFC 8446 §4.2.7 supported_groups(10), R7).
+    if dfm_active {
+        let supported_groups_id = u16::from(ExtensionType::EllipticCurves);
+        let has_disallowed_unknown = exts
+            .unknown_extensions
+            .iter()
+            .any(|&id| id != supported_groups_id);
+        if exts
+            .certificate_status_request_ack
+            .is_some()
+            || has_disallowed_unknown
+        {
+            return Err(common.send_fatal_alert(
+                AlertDescription::UnsupportedExtension,
+                PeerMisbehaved::DisallowedEncryptedExtension,
+            ));
+        }
     }
 
     Ok(())
@@ -496,10 +588,30 @@ impl State<ClientConnectionData> for ExpectEncryptedExtensions {
             HandshakeType::EncryptedExtensions,
             HandshakePayload::EncryptedExtensions
         )?;
+        // PRISMITM-DFM: Log only redacted EncryptedExtensions metadata when DfmProfile is active (R1).
+        #[cfg(feature = "dfm")]
+        if self.config.dfm_profile.is_some() {
+            debug!(
+                "TLS1.3 DFM encrypted extensions (has_server_name={}, has_alpn={}, has_ech_ack={}, unknown_count={})",
+                exts.server_name_ack.is_some(),
+                exts.selected_protocol.is_some(),
+                exts.encrypted_client_hello_ack
+                    .is_some(),
+                exts.unknown_extensions.len(),
+            );
+        } else {
+            debug!("TLS1.3 encrypted extensions: {exts:?}");
+        }
+        #[cfg(not(feature = "dfm"))]
         debug!("TLS1.3 encrypted extensions: {exts:?}");
         self.transcript.add_message(&m);
 
-        validate_encrypted_extensions(cx.common, &self.hello, exts)?;
+        // PRISMITM-DFM: Pass active DFM flag into EE validation (R7).
+        #[cfg(feature = "dfm")]
+        let dfm_active = cx.data.dfm_offered.is_some();
+        #[cfg(not(feature = "dfm"))]
+        let dfm_active = false;
+        validate_encrypted_extensions(cx.common, &self.hello, exts, dfm_active)?;
         hs::process_alpn_protocol(
             cx.common,
             &self.hello.alpn_protocols,
@@ -874,6 +986,27 @@ impl State<ClientConnectionData> for ExpectCertificateRequest {
             HandshakePayload::CertificateRequestTls13
         )?;
         self.transcript.add_message(&m);
+        // PRISMITM-DFM: Log only redacted CertificateRequest metadata when DfmProfile is active (R1).
+        #[cfg(feature = "dfm")]
+        if self.config.dfm_profile.is_some() {
+            debug!(
+                "Got DFM CertificateRequest (context_len={}, sigschemes={}, authorities={})",
+                certreq.context.0.len(),
+                certreq
+                    .extensions
+                    .signature_algorithms
+                    .as_ref()
+                    .map_or(0, Vec::len),
+                certreq
+                    .extensions
+                    .authority_names
+                    .as_ref()
+                    .map_or(0, Vec::len),
+            );
+        } else {
+            debug!("Got CertificateRequest {certreq:?}");
+        }
+        #[cfg(not(feature = "dfm"))]
         debug!("Got CertificateRequest {certreq:?}");
 
         // Fortunately the problems here in TLS1.2 and prior are corrected in
@@ -987,6 +1120,20 @@ impl State<ClientConnectionData> for ExpectCompressedCertificate {
             HandshakeType::CompressedCertificate,
             HandshakePayload::CompressedCertificate
         )?;
+
+        // PRISMITM-DFM: Require selected compression algorithm to be in both CH1 offer and active decompressors.
+        #[cfg(feature = "dfm")]
+        if let Some(dfm) = &cx.data.dfm_offered {
+            if !dfm
+                .cert_compression_algs
+                .contains(&compressed_cert.alg)
+            {
+                return Err(cx.common.send_fatal_alert(
+                    AlertDescription::BadCertificate,
+                    PeerMisbehaved::SelectedUnofferedCertCompression,
+                ));
+            }
+        }
 
         let selected_decompressor = self
             .config
@@ -1156,6 +1303,17 @@ impl State<ClientConnectionData> for ExpectCertificateVerify<'_> {
             HandshakePayload::CertificateVerify
         )?;
 
+        // PRISMITM-DFM: Log only redacted server cert chain metadata when DfmProfile is active (R1).
+        #[cfg(feature = "dfm")]
+        if self.config.dfm_profile.is_some() {
+            trace!(
+                "Server cert chain (certs={})",
+                self.server_cert.cert_chain.len(),
+            );
+        } else {
+            trace!("Server cert is {:?}", self.server_cert.cert_chain);
+        }
+        #[cfg(not(feature = "dfm"))]
         trace!("Server cert is {:?}", self.server_cert.cert_chain);
 
         // 1. Verify the certificate chain.
@@ -1183,6 +1341,27 @@ impl State<ClientConnectionData> for ExpectCertificateVerify<'_> {
             })?;
 
         // 2. Verify their signature on the handshake.
+        // PRISMITM-DFM: Enforce CertificateVerify scheme was both actually offered in CH1
+        // and present in the active verifier set (reject advertise-only ML-DSA / unoffered schemes, R4).
+        #[cfg(feature = "dfm")]
+        if let Some(dfm) = &cx.data.dfm_offered {
+            if crate::dfm::is_advertise_only_signature_scheme(cert_verify.scheme)
+                || !dfm
+                    .active_sig_schemes
+                    .contains(&cert_verify.scheme)
+                || !self
+                    .config
+                    .verifier
+                    .supported_verify_schemes()
+                    .contains(&cert_verify.scheme)
+            {
+                return Err(cx.common.send_fatal_alert(
+                    AlertDescription::IllegalParameter,
+                    PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme,
+                ));
+            }
+        }
+
         let handshake_hash = self.transcript.current_hash();
         let sig_verified = self
             .config
@@ -1525,6 +1704,12 @@ impl ExpectTraffic {
         cx: &mut ClientContext<'_>,
         nst: &NewSessionTicketPayloadTls13,
     ) -> Result<(), Error> {
+        // PRISMITM-DFM: Never cache TLS 1.3 resumption tickets when DfmProfile is active.
+        #[cfg(feature = "dfm")]
+        if cx.data.dfm_offered.is_some() {
+            return Ok(());
+        }
+
         let mut kcx = KernelContext {
             peer_certificates: cx.common.peer_certificates.as_ref(),
             protocol: cx.common.protocol,

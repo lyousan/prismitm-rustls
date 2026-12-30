@@ -113,6 +113,11 @@ pub enum Error {
     ///
     /// Enums holding this variant will never compare equal to each other.
     Other(OtherError),
+
+    // PRISMITM-DFM: Typed dynamic fingerprint mirroring error (ADR-0026).
+    /// An error produced by the DFM L1/L2 engine.
+    #[cfg(feature = "dfm")]
+    Dfm(crate::dfm::DfmError),
 }
 
 /// Specific failure cases from [`keys_match`] or a [`crate::crypto::signer::SigningKey`] that cannot produce a corresponding public key.
@@ -1006,6 +1011,9 @@ impl fmt::Display for Error {
             }
             Self::General(err) => write!(f, "unexpected error: {err}"),
             Self::Other(err) => write!(f, "other error: {err}"),
+            // PRISMITM-DFM: Format typed DFM error.
+            #[cfg(feature = "dfm")]
+            Self::Dfm(err) => write!(f, "dfm error: {err}"),
         }
     }
 }

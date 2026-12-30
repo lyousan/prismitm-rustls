@@ -711,3 +711,102 @@ fn roots() -> RootCertStore {
     .unwrap();
     r
 }
+
+// PRISMITM-DFM: R10 non-DFM regression guard (covers both `not(feature = "dfm")` and `dfm_profile: None`).
+#[cfg(feature = "ring")]
+#[test]
+fn non_dfm_tls13_server_hello_unknown_extension_behavior_unchanged() {
+    use crate::msgs::codec::Codec;
+    use crate::msgs::enums::ExtensionType;
+
+    let provider = crate::crypto::ring::default_provider();
+    let config = ClientConfig::builder_with_provider(provider.into())
+        .with_protocol_versions(&[&crate::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots())
+        .with_no_client_auth();
+
+    let mut client =
+        ClientConnection::new(Arc::new(config), ServerName::try_from("localhost").unwrap())
+            .unwrap();
+    let mut ch_wire = Vec::new();
+    client.write_tls(&mut ch_wire).unwrap();
+
+    let msg = OutboundOpaqueMessage::read(&mut Reader::init(&ch_wire))
+        .unwrap()
+        .into_plain_message();
+    let ch = match Message::try_from(msg).unwrap().payload {
+        MessagePayload::Handshake {
+            parsed: HandshakeMessagePayload(HandshakePayload::ClientHello(ch)),
+            ..
+        } => ch,
+        other => panic!("unexpected message {other:?}"),
+    };
+    let offered_group = ch
+        .extensions
+        .key_shares
+        .as_ref()
+        .unwrap()[0]
+        .group;
+    let offered_pub_len = ch
+        .extensions
+        .key_shares
+        .as_ref()
+        .unwrap()[0]
+        .payload
+        .0
+        .len();
+
+    // Build a raw TLS 1.3 ServerHello that includes `supported_groups` (ext 10),
+    // which was sent in CH and lands in `ServerExtensions.unknown_extensions`.
+    let mut exts = Vec::new();
+    u16::from(ExtensionType::SupportedVersions).encode(&mut exts);
+    2u16.encode(&mut exts);
+    ProtocolVersion::TLSv1_3.encode(&mut exts);
+
+    u16::from(ExtensionType::KeyShare).encode(&mut exts);
+    ((4 + offered_pub_len) as u16).encode(&mut exts);
+    offered_group.encode(&mut exts);
+    (offered_pub_len as u16).encode(&mut exts);
+    exts.extend_from_slice(&vec![0x55u8; offered_pub_len]);
+
+    u16::from(ExtensionType::EllipticCurves).encode(&mut exts);
+    4u16.encode(&mut exts);
+    2u16.encode(&mut exts);
+    NamedGroup::X25519.encode(&mut exts);
+
+    let mut sh_body = Vec::new();
+    ProtocolVersion::TLSv1_2.encode(&mut sh_body);
+    sh_body.extend_from_slice(&[0x42u8; 32]);
+    let sid = ch.session_id.as_ref();
+    (sid.len() as u8).encode(&mut sh_body);
+    sh_body.extend_from_slice(sid);
+    CipherSuite::TLS13_AES_128_GCM_SHA256.encode(&mut sh_body);
+    0u8.encode(&mut sh_body);
+    (exts.len() as u16).encode(&mut sh_body);
+    sh_body.extend_from_slice(&exts);
+
+    let mut hs = vec![0x02u8];
+    let hl = sh_body.len();
+    hs.push(((hl >> 16) & 0xff) as u8);
+    hs.push(((hl >> 8) & 0xff) as u8);
+    hs.push((hl & 0xff) as u8);
+    hs.extend_from_slice(&sh_body);
+
+    let mut rec = vec![0x16u8];
+    ProtocolVersion::TLSv1_2.encode(&mut rec);
+    (hs.len() as u16).encode(&mut rec);
+    rec.extend_from_slice(&hs);
+
+    client
+        .read_tls(&mut rec.as_slice())
+        .unwrap();
+    let res = client.process_new_packets();
+    assert_ne!(
+        res,
+        Err(Error::PeerMisbehaved(
+            PeerMisbehaved::UnexpectedCleartextExtension
+        )),
+        "non-DFM TLS 1.3 ServerHello must preserve upstream unknown_extensions behavior"
+    );
+}

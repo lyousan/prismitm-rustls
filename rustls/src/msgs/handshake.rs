@@ -978,6 +978,10 @@ extension_struct! {
 
         /// Extensions that must appear contiguously.
         pub(crate) contiguous_extensions: Vec<ExtensionType>,
+
+        // PRISMITM-DFM: Finalized exact-order wire extensions when DfmProfile is active.
+        #[cfg(feature = "dfm")]
+        pub(crate) dfm_wire_extensions: Option<crate::dfm::DfmWireExtensions>,
     }
 }
 
@@ -1010,6 +1014,9 @@ impl ClientExtensions<'_> {
             encrypted_client_hello_outer,
             order_seed,
             contiguous_extensions,
+            // PRISMITM-DFM: Preserve finalized DFM wire extensions in into_owned.
+            #[cfg(feature = "dfm")]
+            dfm_wire_extensions,
         } = self;
         ClientExtensions {
             server_name: server_name.map(|x| x.into_owned()),
@@ -1038,6 +1045,9 @@ impl ClientExtensions<'_> {
             encrypted_client_hello_outer,
             order_seed,
             contiguous_extensions,
+            // PRISMITM-DFM: Preserve finalized DFM wire extensions in into_owned.
+            #[cfg(feature = "dfm")]
+            dfm_wire_extensions,
         }
     }
 
@@ -1097,6 +1107,13 @@ impl ClientExtensions<'_> {
 
 impl<'a> Codec<'a> for ClientExtensions<'a> {
     fn encode(&self, bytes: &mut Vec<u8>) {
+        // PRISMITM-DFM: Emit finalized exact-order DFM wire extensions when present.
+        #[cfg(feature = "dfm")]
+        if let Some(dfm_exts) = &self.dfm_wire_extensions {
+            dfm_exts.encode(bytes);
+            return;
+        }
+
         let order = self.used_extensions_in_encoding_order();
 
         if order.is_empty() {

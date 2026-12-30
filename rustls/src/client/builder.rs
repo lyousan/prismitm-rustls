@@ -186,6 +186,9 @@ impl ConfigBuilder<ClientConfig, WantsClientCert> {
             cert_decompressors: compress::default_cert_decompressors().to_vec(),
             ech_mode: self.state.client_ech_mode,
             send_ticket_request: None,
+            // PRISMITM-DFM: Default to disabled DFM profile.
+            #[cfg(feature = "dfm")]
+            dfm_profile: None,
         }
     }
 }

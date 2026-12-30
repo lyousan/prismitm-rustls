@@ -398,6 +398,20 @@ impl State<ClientConnectionData> for ExpectCertificateStatus<'_> {
         )?
         .into_inner();
 
+        // PRISMITM-DFM: Log only redacted OCSP response length when DfmProfile is active (R1).
+        #[cfg(feature = "dfm")]
+        if self.config.dfm_profile.is_some() {
+            trace!(
+                "Server stapled OCSP response (len={})",
+                server_cert_ocsp_response.len(),
+            );
+        } else {
+            trace!(
+                "Server stapled OCSP response is {:?}",
+                server_cert_ocsp_response
+            );
+        }
+        #[cfg(not(feature = "dfm"))]
         trace!(
             "Server stapled OCSP response is {:?}",
             server_cert_ocsp_response
@@ -485,7 +499,19 @@ impl State<ClientConnectionData> for ExpectServerKx<'_> {
                     debug!("ECDHE curve is {:?}", ecdhe.curve_params)
                 }
                 ServerKeyExchangeParams::Dh(dhe) => {
-                    debug!("DHE params are p = {:?}, g = {:?}", dhe.dh_p, dhe.dh_g)
+                    // PRISMITM-DFM: Log only redacted DHE parameter lengths when DfmProfile is active (R1).
+                    #[cfg(feature = "dfm")]
+                    if self.config.dfm_profile.is_some() {
+                        debug!(
+                            "DHE params (p_len={}, g_len={})",
+                            dhe.dh_p.0.len(),
+                            dhe.dh_g.0.len(),
+                        );
+                    } else {
+                        debug!("DHE params are p = {:?}, g = {:?}", dhe.dh_p, dhe.dh_g);
+                    }
+                    #[cfg(not(feature = "dfm"))]
+                    debug!("DHE params are p = {:?}, g = {:?}", dhe.dh_p, dhe.dh_g);
                 }
             }
         }
@@ -748,6 +774,19 @@ impl State<ClientConnectionData> for ExpectCertificateRequest<'_> {
             HandshakePayload::CertificateRequest
         )?;
         self.transcript.add_message(&m);
+        // PRISMITM-DFM: Log only redacted CertificateRequest metadata when DfmProfile is active (R1).
+        #[cfg(feature = "dfm")]
+        if self.config.dfm_profile.is_some() {
+            debug!(
+                "Got DFM CertificateRequest (certtypes={}, sigschemes={}, canames={})",
+                certreq.certtypes.len(),
+                certreq.sigschemes.len(),
+                certreq.canames.len(),
+            );
+        } else {
+            debug!("Got CertificateRequest {certreq:?}");
+        }
+        #[cfg(not(feature = "dfm"))]
         debug!("Got CertificateRequest {certreq:?}");
 
         // The RFC jovially describes the design here as 'somewhat complicated'
@@ -844,6 +883,17 @@ impl State<ClientConnectionData> for ExpectServerDone<'_> {
 
         cx.common.check_aligned_handshake()?;
 
+        // PRISMITM-DFM: Log only redacted server cert chain metadata when DfmProfile is active (R1).
+        #[cfg(feature = "dfm")]
+        if st.config.dfm_profile.is_some() {
+            trace!(
+                "Server cert chain (certs={})",
+                st.server_cert.cert_chain.len(),
+            );
+        } else {
+            trace!("Server cert is {:?}", st.server_cert.cert_chain);
+        }
+        #[cfg(not(feature = "dfm"))]
         trace!("Server cert is {:?}", st.server_cert.cert_chain);
         debug!("Server DNS name is {:?}", st.server_name);
 
@@ -896,6 +946,26 @@ impl State<ClientConnectionData> for ExpectServerDone<'_> {
 
             // Check the signature is compatible with the ciphersuite.
             let sig = &st.server_kx.kx_sig;
+            // PRISMITM-DFM: Enforce SKE signature scheme was both actually offered in CH1
+            // and present in the active verifier set (reject advertise-only ML-DSA / unoffered schemes, R4).
+            #[cfg(feature = "dfm")]
+            if let Some(dfm) = &cx.data.dfm_offered {
+                if crate::dfm::is_advertise_only_signature_scheme(sig.scheme)
+                    || !dfm
+                        .active_sig_schemes
+                        .contains(&sig.scheme)
+                    || !st
+                        .config
+                        .verifier
+                        .supported_verify_schemes()
+                        .contains(&sig.scheme)
+                {
+                    return Err(cx.common.send_fatal_alert(
+                        AlertDescription::IllegalParameter,
+                        PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme,
+                    ));
+                }
+            }
             if !SupportedCipherSuite::from(suite)
                 .usable_for_signature_algorithm(sig.scheme.algorithm())
             {
@@ -933,17 +1003,51 @@ impl State<ClientConnectionData> for ExpectServerDone<'_> {
             &st.server_kx.kx_params,
         )?;
         let maybe_skxg = match &kx_params {
-            ServerKeyExchangeParams::Ecdh(ecdh) => st
-                .config
-                .find_kx_group(ecdh.curve_params.named_group, ProtocolVersion::TLSv1_2),
+            ServerKeyExchangeParams::Ecdh(ecdh) => {
+                // PRISMITM-DFM: Enforce SKE named group policy BEFORE CryptoProvider lookup
+                // (reject advertise-only P-521 / unoffered groups even under custom providers, R15).
+                #[cfg(feature = "dfm")]
+                let offered_ok = cx
+                    .data
+                    .dfm_offered
+                    .as_ref()
+                    .map_or(true, |dfm| {
+                        !crate::dfm::is_advertise_only_named_group(ecdh.curve_params.named_group)
+                            && dfm
+                                .active_groups
+                                .contains(&ecdh.curve_params.named_group)
+                    });
+                #[cfg(not(feature = "dfm"))]
+                let offered_ok = true;
+                offered_ok
+                    .then(|| {
+                        st.config
+                            .find_kx_group(ecdh.curve_params.named_group, ProtocolVersion::TLSv1_2)
+                    })
+                    .flatten()
+            }
             ServerKeyExchangeParams::Dh(dh) => {
                 let ffdhe_group = dh.as_ffdhe_group();
 
+                // PRISMITM-DFM: Enforce advertise-only and offered active-group policy on DHE SKE (R15).
                 st.config
                     .provider
                     .kx_groups
                     .iter()
-                    .find(|kxg| kxg.ffdhe_group() == Some(ffdhe_group))
+                    .find(|kxg| {
+                        #[cfg(feature = "dfm")]
+                        let dfm_ok = cx
+                            .data
+                            .dfm_offered
+                            .as_ref()
+                            .map_or(true, |dfm| {
+                                !crate::dfm::is_advertise_only_named_group(kxg.name())
+                                    && dfm.active_groups.contains(&kxg.name())
+                            });
+                        #[cfg(not(feature = "dfm"))]
+                        let dfm_ok = true;
+                        dfm_ok && kxg.ffdhe_group() == Some(ffdhe_group)
+                    })
                     .copied()
             }
         };
@@ -1218,6 +1322,12 @@ impl ExpectFinished {
             lifetime,
             self.using_ems,
         );
+
+        // PRISMITM-DFM: Never cache TLS 1.2 resumption sessions when DfmProfile is active.
+        #[cfg(feature = "dfm")]
+        if self.config.dfm_profile.is_some() {
+            return;
+        }
 
         self.config
             .resumption
