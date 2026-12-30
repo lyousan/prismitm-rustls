@@ -1,0 +1,868 @@
+//! Offline integration tests for `rustls::tokio` (adapted from `tokio-rustls` 0.26.5).
+//!
+//! Runs as an external consumer crate to prove `rustls::tokio` operates directly
+//! on this fork's `ClientConfig`, `ServerConfig`, and `CryptoProvider` types with
+//! zero duplicate `rustls` crate dependency.
+
+#![cfg(all(feature = "tokio", feature = "ring"))]
+#![allow(clippy::disallowed_types)]
+
+use core::pin::Pin;
+use core::task::{Context, Poll};
+use std::io::{self, IoSlice};
+use std::sync::Arc;
+use std::time::Duration;
+
+use rustls::crypto::CryptoProvider;
+use rustls::pki_types::ServerName;
+use rustls::server::Acceptor;
+#[cfg(feature = "dfm")]
+use rustls::tokio::TlsStream;
+use rustls::tokio::{LazyConfigAcceptor, TlsAcceptor, TlsConnector};
+use rustls::{
+    CertificateError, ClientConfig, Error, ProtocolVersion, RootCertStore, ServerConfig, version,
+};
+#[cfg(feature = "dfm")]
+use rustls::{HandshakeKind, NamedGroup};
+use rustls_test::KeyType;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::timeout;
+
+const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn active_provider() -> CryptoProvider {
+    #[cfg(feature = "dfm")]
+    {
+        rustls::dfm::default_provider()
+    }
+    #[cfg(not(feature = "dfm"))]
+    {
+        rustls::crypto::ring::default_provider()
+    }
+}
+
+fn root_store_for(kt: KeyType) -> RootCertStore {
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(kt.ca_cert().into_owned())
+        .unwrap();
+    roots
+}
+
+fn make_client_config(
+    provider: CryptoProvider,
+    ca: KeyType,
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> Arc<ClientConfig> {
+    Arc::new(
+        ClientConfig::builder_with_provider(provider.into())
+            .with_protocol_versions(versions)
+            .unwrap()
+            .with_root_certificates(root_store_for(ca))
+            .with_no_client_auth(),
+    )
+}
+
+fn make_server_config(
+    provider: CryptoProvider,
+    kt: KeyType,
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> Arc<ServerConfig> {
+    Arc::new(
+        ServerConfig::builder_with_provider(provider.into())
+            .with_protocol_versions(versions)
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(kt.get_chain(), kt.get_key())
+            .unwrap(),
+    )
+}
+
+fn localhost() -> ServerName<'static> {
+    ServerName::try_from("localhost").unwrap()
+}
+
+fn deterministic_payload(len: usize, seed: u8) -> Vec<u8> {
+    (0..len)
+        .map(|i| seed.wrapping_add((i.wrapping_mul(31) ^ (i >> 5)) as u8))
+        .collect()
+}
+
+/// Transport wrapper that injects short reads, short writes, and periodic
+/// `Poll::Pending` backpressure to exercise AsyncRead/AsyncWrite buffering.
+struct BackpressureIo<T> {
+    inner: T,
+    max_read: usize,
+    max_write: usize,
+    read_polls: usize,
+    write_polls: usize,
+    flush_polls: usize,
+}
+
+impl<T> BackpressureIo<T> {
+    fn new(inner: T, max_read: usize, max_write: usize) -> Self {
+        Self {
+            inner,
+            max_read,
+            max_write,
+            read_polls: 0,
+            write_polls: 0,
+            flush_polls: 0,
+        }
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for BackpressureIo<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.read_polls += 1;
+        if self.read_polls % 3 == 1 {
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        let cap = buf.remaining().min(self.max_read);
+        let mut tmp = vec![0u8; cap];
+        let mut sub = ReadBuf::new(&mut tmp);
+        match Pin::new(&mut self.inner).poll_read(cx, &mut sub) {
+            Poll::Ready(Ok(())) => {
+                buf.put_slice(sub.filled());
+                Poll::Ready(Ok(()))
+            }
+            other => other,
+        }
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for BackpressureIo<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.write_polls += 1;
+        if self.write_polls % 3 == 1 {
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        let len = buf.len().min(self.max_write);
+        Pin::new(&mut self.inner).poll_write(cx, &buf[..len])
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.flush_polls += 1;
+        if self.flush_polls % 2 == 1 {
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Immediate-EOF mock transport (reused from upstream `tokio-rustls` stream tests).
+#[derive(Debug)]
+struct EofIo;
+
+impl AsyncRead for EofIo {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for EofIo {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Poll::Ready(Ok(0))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn async_handshake_and_bidirectional_data_over_duplex() {
+    timeout(TEST_TIMEOUT, async {
+        let client_cfg = make_client_config(
+            rustls::crypto::ring::default_provider(),
+            KeyType::EcdsaP256,
+            &[&version::TLS13],
+        );
+        let server_cfg = make_server_config(
+            rustls::crypto::ring::default_provider(),
+            KeyType::EcdsaP256,
+            &[&version::TLS13],
+        );
+
+        let connector = TlsConnector::from(client_cfg);
+        let acceptor = TlsAcceptor::from(server_cfg);
+        let (client_io, server_io) = tokio::io::duplex(4096);
+
+        let server_task = tokio::spawn(async move {
+            let mut stream = acceptor
+                .accept(server_io)
+                .await
+                .unwrap();
+            assert_eq!(
+                stream.get_ref().1.protocol_version(),
+                Some(ProtocolVersion::TLSv1_3)
+            );
+            let mut req = [0u8; 16];
+            stream
+                .read_exact(&mut req)
+                .await
+                .unwrap();
+            assert_eq!(&req, b"hello-ring-async");
+            stream
+                .write_all(b"world-ring-async")
+                .await
+                .unwrap();
+            stream.flush().await.unwrap();
+            stream.shutdown().await.unwrap();
+            let mut eof = [0u8; 8];
+            assert_eq!(stream.read(&mut eof).await.unwrap(), 0);
+        });
+
+        let mut stream = connector
+            .connect(localhost(), client_io)
+            .await
+            .unwrap();
+        assert_eq!(
+            stream.get_ref().1.protocol_version(),
+            Some(ProtocolVersion::TLSv1_3)
+        );
+        stream
+            .write_all(b"hello-ring-async")
+            .await
+            .unwrap();
+        stream.flush().await.unwrap();
+
+        let mut resp = Vec::new();
+        stream
+            .read_to_end(&mut resp)
+            .await
+            .unwrap();
+        assert_eq!(resp, b"world-ring-async");
+
+        stream.shutdown().await.unwrap();
+        server_task.await.unwrap();
+    })
+    .await
+    .expect("duplex handshake test timed out");
+}
+
+#[cfg(feature = "dfm")]
+#[tokio::test]
+async fn async_dfm_x25519_mlkem768_handshake_and_data_over_localhost_tcp() {
+    timeout(TEST_TIMEOUT, async {
+        let client_cfg = make_client_config(
+            rustls::dfm::default_provider(),
+            KeyType::EcdsaP256,
+            &[&version::TLS13],
+        );
+        let server_cfg = make_server_config(
+            rustls::dfm::default_provider(),
+            KeyType::EcdsaP256,
+            &[&version::TLS13],
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = TlsAcceptor::from(server_cfg);
+        let connector = TlsConnector::from(client_cfg);
+
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let tls = acceptor.accept(tcp).await.unwrap();
+            let mut unified: TlsStream<TcpStream> = TlsStream::from(tls);
+            assert_eq!(
+                unified
+                    .get_ref()
+                    .1
+                    .negotiated_key_exchange_group()
+                    .unwrap()
+                    .name(),
+                NamedGroup::X25519MLKEM768
+            );
+            assert_eq!(
+                unified.get_ref().1.handshake_kind(),
+                Some(HandshakeKind::Full)
+            );
+
+            let mut buf = [0u8; 20];
+            unified
+                .read_exact(&mut buf)
+                .await
+                .unwrap();
+            assert_eq!(&buf, b"ping-dfm-tokio-local");
+            unified
+                .write_all(b"pong-dfm-tokio-local")
+                .await
+                .unwrap();
+            unified.flush().await.unwrap();
+            unified.shutdown().await.unwrap();
+            let mut tail = [0u8; 4];
+            assert_eq!(unified.read(&mut tail).await.unwrap(), 0);
+        });
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let tls = connector
+            .connect(localhost(), tcp)
+            .await
+            .unwrap();
+        let mut unified: TlsStream<TcpStream> = TlsStream::from(tls);
+        assert_eq!(
+            unified
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .unwrap()
+                .name(),
+            NamedGroup::X25519MLKEM768
+        );
+
+        unified
+            .write_all(b"ping-dfm-tokio-local")
+            .await
+            .unwrap();
+        unified.flush().await.unwrap();
+        let mut resp = Vec::new();
+        unified
+            .read_to_end(&mut resp)
+            .await
+            .unwrap();
+        assert_eq!(resp, b"pong-dfm-tokio-local");
+        unified.shutdown().await.unwrap();
+
+        server_task.await.unwrap();
+    })
+    .await
+    .expect("localhost TCP dfm handshake test timed out");
+}
+
+#[cfg(feature = "dfm")]
+#[tokio::test]
+async fn async_dfm_hrr_x25519_mlkem768_over_duplex() {
+    timeout(TEST_TIMEOUT, async {
+        let client_provider = CryptoProvider {
+            kx_groups: vec![
+                rustls::dfm::kx_group::SECP256R1,
+                rustls::dfm::kx_group::X25519MLKEM768,
+            ],
+            ..rustls::dfm::default_provider()
+        };
+        let server_provider = CryptoProvider {
+            kx_groups: vec![rustls::dfm::kx_group::X25519MLKEM768],
+            ..rustls::dfm::default_provider()
+        };
+
+        let connector = TlsConnector::from(make_client_config(
+            client_provider,
+            KeyType::EcdsaP256,
+            &[&version::TLS13],
+        ));
+        let acceptor = TlsAcceptor::from(make_server_config(
+            server_provider,
+            KeyType::EcdsaP256,
+            &[&version::TLS13],
+        ));
+        let (client_io, server_io) = tokio::io::duplex(4096);
+
+        let server_task = tokio::spawn(async move {
+            let mut tls = acceptor
+                .accept(server_io)
+                .await
+                .unwrap();
+            assert_eq!(
+                tls.get_ref().1.handshake_kind(),
+                Some(HandshakeKind::FullWithHelloRetryRequest)
+            );
+            assert_eq!(
+                tls.get_ref()
+                    .1
+                    .negotiated_key_exchange_group()
+                    .unwrap()
+                    .name(),
+                NamedGroup::X25519MLKEM768
+            );
+            let mut req = [0u8; 8];
+            tls.read_exact(&mut req).await.unwrap();
+            assert_eq!(&req, b"hrr-ping");
+            tls.write_all(b"hrr-pong")
+                .await
+                .unwrap();
+            tls.flush().await.unwrap();
+            tls.shutdown().await.unwrap();
+            let mut tail = [0u8; 4];
+            assert_eq!(tls.read(&mut tail).await.unwrap(), 0);
+        });
+
+        let mut tls = connector
+            .connect(localhost(), client_io)
+            .await
+            .unwrap();
+        assert_eq!(
+            tls.get_ref().1.handshake_kind(),
+            Some(HandshakeKind::FullWithHelloRetryRequest)
+        );
+        assert_eq!(
+            tls.get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .unwrap()
+                .name(),
+            NamedGroup::X25519MLKEM768
+        );
+        tls.write_all(b"hrr-ping")
+            .await
+            .unwrap();
+        tls.flush().await.unwrap();
+        let mut resp = Vec::new();
+        tls.read_to_end(&mut resp)
+            .await
+            .unwrap();
+        assert_eq!(resp, b"hrr-pong");
+        tls.shutdown().await.unwrap();
+
+        server_task.await.unwrap();
+    })
+    .await
+    .expect("async HRR test timed out");
+}
+
+#[tokio::test]
+async fn async_certificate_rejection_enforces_ca_and_hostname() {
+    timeout(TEST_TIMEOUT, async {
+        let server_cfg =
+            make_server_config(active_provider(), KeyType::EcdsaP256, &[&version::TLS13]);
+        let acceptor = TlsAcceptor::from(server_cfg);
+
+        // 1. Untrusted CA root must fail with UnknownIssuer (and FallibleConnect returns IO).
+        let wrong_ca_connector = TlsConnector::from(make_client_config(
+            active_provider(),
+            KeyType::Rsa2048,
+            &[&version::TLS13],
+        ));
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let server_acceptor = acceptor.clone();
+        let server_task = tokio::spawn(async move { server_acceptor.accept(server_io).await });
+
+        let (err, _recovered_io) = wrong_ca_connector
+            .connect(localhost(), client_io)
+            .into_fallible()
+            .await
+            .expect_err("untrusted CA must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let inner = err
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<Error>())
+            .expect("io::Error must wrap rustls::Error");
+        assert_eq!(
+            *inner,
+            Error::InvalidCertificate(CertificateError::UnknownIssuer)
+        );
+        let _ = server_task.await.unwrap();
+
+        // 2. Hostname mismatch must fail with NotValidForNameContext.
+        let valid_ca_connector = TlsConnector::from(make_client_config(
+            active_provider(),
+            KeyType::EcdsaP256,
+            &[&version::TLS13],
+        ));
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let server_task = tokio::spawn(async move { acceptor.accept(server_io).await });
+
+        let err = valid_ca_connector
+            .connect(
+                ServerName::try_from("wrong-host.invalid").unwrap(),
+                client_io,
+            )
+            .await
+            .expect_err("hostname mismatch must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let inner = err
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<Error>())
+            .expect("io::Error must wrap rustls::Error");
+        assert!(matches!(
+            inner,
+            Error::InvalidCertificate(CertificateError::NotValidForNameContext { .. })
+        ));
+        let _ = server_task.await.unwrap();
+    })
+    .await
+    .expect("certificate rejection test timed out");
+}
+
+#[tokio::test]
+async fn async_backpressure_and_short_writes_preserve_byte_integrity() {
+    timeout(TEST_TIMEOUT, async {
+        let client_cfg =
+            make_client_config(active_provider(), KeyType::EcdsaP256, &[&version::TLS13]);
+        let server_cfg =
+            make_server_config(active_provider(), KeyType::EcdsaP256, &[&version::TLS13]);
+
+        let connector = TlsConnector::from(client_cfg);
+        let acceptor = TlsAcceptor::from(server_cfg);
+
+        // Tight 256-byte duplex buffer + forced short reads (23 B), short writes (17 B),
+        // periodic Poll::Pending, and small rustls internal buffer limits (4 KiB).
+        let (raw_client, raw_server) = tokio::io::duplex(256);
+        let client_io = BackpressureIo::new(raw_client, 23, 17);
+        let server_io = BackpressureIo::new(raw_server, 19, 13);
+
+        let c2s_payload = deterministic_payload(96 * 1024, 0x3a);
+        let s2c_payload = deterministic_payload(96 * 1024, 0x95);
+
+        let expected_c2s = c2s_payload.clone();
+        let server_send = s2c_payload.clone();
+        let server_task = tokio::spawn(async move {
+            let server_tls = acceptor
+                .accept_with(server_io, |conn| conn.set_buffer_limit(Some(4096)))
+                .await
+                .unwrap();
+            let (mut reader, mut writer) = tokio::io::split(server_tls);
+
+            let read_fut = async {
+                let mut got = Vec::with_capacity(expected_c2s.len());
+                reader
+                    .read_to_end(&mut got)
+                    .await
+                    .unwrap();
+                got
+            };
+            let write_fut = async {
+                // Exercise vectored writes across small slices under backpressure.
+                let mut offset = 0usize;
+                while offset < server_send.len() {
+                    let end1 = (offset + 509).min(server_send.len());
+                    let end2 = (end1 + 733).min(server_send.len());
+                    let slices = [
+                        IoSlice::new(&server_send[offset..end1]),
+                        IoSlice::new(&server_send[end1..end2]),
+                    ];
+                    let n = writer
+                        .write_vectored(&slices)
+                        .await
+                        .unwrap();
+                    assert!(n > 0);
+                    offset += n;
+                }
+                writer.flush().await.unwrap();
+                writer.shutdown().await.unwrap();
+            };
+
+            let (got, ()) = tokio::join!(read_fut, write_fut);
+            assert_eq!(got.len(), expected_c2s.len());
+            assert_eq!(got, expected_c2s);
+        });
+
+        let client_tls = connector
+            .connect_with(localhost(), client_io, |conn| {
+                conn.set_buffer_limit(Some(4096));
+            })
+            .await
+            .unwrap();
+        let (mut reader, mut writer) = tokio::io::split(client_tls);
+
+        let read_fut = async {
+            let mut got = Vec::with_capacity(s2c_payload.len());
+            reader
+                .read_to_end(&mut got)
+                .await
+                .unwrap();
+            got
+        };
+        let write_fut = async {
+            writer
+                .write_all(&c2s_payload)
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+            writer.shutdown().await.unwrap();
+        };
+
+        let (got, ()) = tokio::join!(read_fut, write_fut);
+        assert_eq!(got.len(), s2c_payload.len());
+        assert_eq!(got, s2c_payload);
+
+        server_task.await.unwrap();
+    })
+    .await
+    .expect("backpressure and short-write test timed out");
+}
+
+#[tokio::test]
+async fn async_close_notify_eof_and_premature_truncation_errors() {
+    timeout(TEST_TIMEOUT, async {
+        let client_cfg =
+            make_client_config(active_provider(), KeyType::EcdsaP256, &[&version::TLS13]);
+        let server_cfg =
+            make_server_config(active_provider(), KeyType::EcdsaP256, &[&version::TLS13]);
+        let connector = TlsConnector::from(client_cfg);
+        let acceptor = TlsAcceptor::from(server_cfg);
+
+        // 1. Clean close_notify produces Ok(0) EOF after payload.
+        {
+            let (client_io, server_io) = tokio::io::duplex(4096);
+            let acceptor = acceptor.clone();
+            let server_task = tokio::spawn(async move {
+                let mut tls = acceptor
+                    .accept(server_io)
+                    .await
+                    .unwrap();
+                tls.write_all(b"clean-shutdown-body")
+                    .await
+                    .unwrap();
+                tls.flush().await.unwrap();
+                tls.shutdown().await.unwrap();
+            });
+
+            let mut tls = connector
+                .connect(localhost(), client_io)
+                .await
+                .unwrap();
+            let mut out = Vec::new();
+            tls.read_to_end(&mut out).await.unwrap();
+            assert_eq!(out, b"clean-shutdown-body");
+            let mut extra = [0u8; 4];
+            assert_eq!(tls.read(&mut extra).await.unwrap(), 0);
+            server_task.await.unwrap();
+        }
+
+        // 2. Dropping raw transport without close_notify yields UnexpectedEof error.
+        {
+            let (client_io, server_io) = tokio::io::duplex(4096);
+            let acceptor = acceptor.clone();
+            let server_task = tokio::spawn(async move {
+                let mut tls = acceptor
+                    .accept(server_io)
+                    .await
+                    .unwrap();
+                tls.write_all(b"truncated-body")
+                    .await
+                    .unwrap();
+                tls.flush().await.unwrap();
+                // Drop underlying stream directly without sending TLS close_notify.
+                let (raw_io, _session) = tls.into_inner();
+                drop(raw_io);
+            });
+
+            let mut tls = connector
+                .connect(localhost(), client_io)
+                .await
+                .unwrap();
+            let mut first = [0u8; 14];
+            tls.read_exact(&mut first)
+                .await
+                .unwrap();
+            assert_eq!(&first, b"truncated-body");
+
+            let mut tail = [0u8; 8];
+            let err = tls
+                .read(&mut tail)
+                .await
+                .expect_err("closing transport without close_notify must error");
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+            server_task.await.unwrap();
+        }
+
+        // 3. Premature EOF during handshake (read EOF & write WriteZero).
+        {
+            let (client_io, server_io) = tokio::io::duplex(4096);
+            drop(server_io);
+            let err = connector
+                .connect(localhost(), client_io)
+                .await
+                .expect_err("EOF before ServerHello must fail");
+            assert!(
+                matches!(
+                    err.kind(),
+                    io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
+                ),
+                "unexpected error kind: {:?}",
+                err.kind()
+            );
+
+            let err = connector
+                .connect(localhost(), EofIo)
+                .await
+                .expect_err("write-zero transport during handshake must fail");
+            assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+        }
+    })
+    .await
+    .expect("close_notify and truncation test timed out");
+}
+
+#[tokio::test]
+async fn async_half_close_drains_remaining_data_without_deadlock() {
+    timeout(TEST_TIMEOUT, async {
+        let client_cfg =
+            make_client_config(active_provider(), KeyType::EcdsaP256, &[&version::TLS13]);
+        let server_cfg =
+            make_server_config(active_provider(), KeyType::EcdsaP256, &[&version::TLS13]);
+        let connector = TlsConnector::from(client_cfg);
+        let acceptor = TlsAcceptor::from(server_cfg);
+
+        let request_bytes = deterministic_payload(8 * 1024, 0x11);
+        let response_bytes = deterministic_payload(32 * 1024, 0x77);
+
+        // Case A: In-memory bounded duplex(512).
+        {
+            let (client_io, server_io) = tokio::io::duplex(512);
+            let acceptor = acceptor.clone();
+            let req_expected = request_bytes.clone();
+            let resp_send = response_bytes.clone();
+
+            let server_task = tokio::spawn(async move {
+                let mut tls = acceptor
+                    .accept(server_io)
+                    .await
+                    .unwrap();
+                let mut got = Vec::new();
+                tls.read_to_end(&mut got).await.unwrap();
+                assert_eq!(got, req_expected);
+
+                // Write multi-record response AFTER peer has sent close_notify & half-closed.
+                tls.write_all(&resp_send).await.unwrap();
+                tls.flush().await.unwrap();
+                tls.shutdown().await.unwrap();
+            });
+
+            let mut tls = connector
+                .connect(localhost(), client_io)
+                .await
+                .unwrap();
+            tls.write_all(&request_bytes)
+                .await
+                .unwrap();
+            tls.flush().await.unwrap();
+            // Half-close client write direction (sends close_notify + duplex write shutdown).
+            tls.shutdown().await.unwrap();
+
+            // Client must still cleanly receive all remaining server data (via AsyncBufRead)
+            // and server close_notify.
+            let mut got_resp = Vec::new();
+            tokio::io::copy_buf(&mut tls, &mut got_resp)
+                .await
+                .unwrap();
+            assert_eq!(got_resp, response_bytes);
+            server_task.await.unwrap();
+        }
+
+        // Case B: Real localhost TCP half-close (FIN in client->server direction).
+        {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .unwrap();
+            let addr = listener.local_addr().unwrap();
+            let req_expected = request_bytes.clone();
+            let resp_send = response_bytes.clone();
+
+            let server_task = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut tls = acceptor.accept(tcp).await.unwrap();
+                let mut got = Vec::new();
+                tls.read_to_end(&mut got).await.unwrap();
+                assert_eq!(got, req_expected);
+
+                tls.write_all(&resp_send).await.unwrap();
+                tls.flush().await.unwrap();
+                tls.shutdown().await.unwrap();
+            });
+
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let mut tls = connector
+                .connect(localhost(), tcp)
+                .await
+                .unwrap();
+            tls.write_all(&request_bytes)
+                .await
+                .unwrap();
+            tls.flush().await.unwrap();
+            tls.shutdown().await.unwrap();
+
+            let mut got_resp = Vec::new();
+            tls.read_to_end(&mut got_resp)
+                .await
+                .unwrap();
+            assert_eq!(got_resp, response_bytes);
+            server_task.await.unwrap();
+        }
+    })
+    .await
+    .expect("half-close remaining-data test timed out");
+}
+
+#[tokio::test]
+async fn async_lazy_config_acceptor_inspects_sni_and_completes() {
+    timeout(TEST_TIMEOUT, async {
+        let client_cfg =
+            make_client_config(active_provider(), KeyType::EcdsaP256, &[&version::TLS13]);
+        let server_cfg =
+            make_server_config(active_provider(), KeyType::EcdsaP256, &[&version::TLS13]);
+        let connector = TlsConnector::from(client_cfg);
+        let (client_io, server_io) = tokio::io::duplex(4096);
+
+        let server_task = tokio::spawn(async move {
+            let start = LazyConfigAcceptor::new(Acceptor::default(), server_io)
+                .await
+                .unwrap();
+            assert_eq!(start.client_hello().server_name(), Some("localhost"));
+            let mut tls = start
+                .into_stream(server_cfg)
+                .await
+                .unwrap();
+            let mut buf = [0u8; 9];
+            tls.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"lazy-ping");
+            tls.write_all(b"lazy-pong")
+                .await
+                .unwrap();
+            tls.flush().await.unwrap();
+            tls.shutdown().await.unwrap();
+            let mut tail = [0u8; 4];
+            assert_eq!(tls.read(&mut tail).await.unwrap(), 0);
+        });
+
+        let mut tls = connector
+            .connect(localhost(), client_io)
+            .await
+            .unwrap();
+        tls.write_all(b"lazy-ping")
+            .await
+            .unwrap();
+        tls.flush().await.unwrap();
+        let mut resp = Vec::new();
+        tls.read_to_end(&mut resp)
+            .await
+            .unwrap();
+        assert_eq!(resp, b"lazy-pong");
+        tls.shutdown().await.unwrap();
+
+        server_task.await.unwrap();
+    })
+    .await
+    .expect("lazy config acceptor test timed out");
+}

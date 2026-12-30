@@ -448,6 +448,10 @@ mod stream;
 #[cfg(feature = "tls12")]
 mod tls12;
 mod tls13;
+// PRISMITM-DFM: Optional Tokio async TLS driver adapted from tokio-rustls 0.26.5 (ADR-0026).
+#[cfg(feature = "tokio")]
+#[path = "dfm/tokio/mod.rs"]
+pub mod tokio;
 mod vecbuf;
 mod verify;
 #[cfg(test)]
