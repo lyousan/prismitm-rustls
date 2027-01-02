@@ -142,6 +142,7 @@ pub(crate) struct DfmOfferedSnapshot {
     pub(crate) offered_tls12: bool,
     pub(crate) offered_tls13: bool,
     pub(crate) offered_renegotiation_scsv: bool,
+    pub(crate) offered_empty_session_ticket: bool,
     pub(crate) active_groups: Vec<NamedGroup>,
     pub(crate) active_sig_schemes: Vec<SignatureScheme>,
     pub(crate) cert_compression_algs: Vec<CertificateCompressionAlgorithm>,
@@ -1033,6 +1034,7 @@ pub(crate) fn build_client_hello(
     let mut sent_extensions: Vec<ExtensionType> = Vec::new();
     let mut padding_slot_index: Option<usize> = None;
     let mut emitted_cookie = false;
+    let mut offered_empty_session_ticket = false;
     let mut grease_ext_cursor = 0usize;
 
     for ext in &profile.extensions {
@@ -1188,8 +1190,11 @@ pub(crate) fn build_client_hello(
                 sent_extensions.push(ExtensionType::RecordSizeLimit);
             }
             DfmExtensionTemplate::EmptySessionTicket => {
-                // Strictly empty 0-byte advertise-only slot; never resumes & never in sent_extensions.
+                // Strictly empty 0-byte slot; never resumes. Not added to sent_extensions so
+                // TLS 1.3 ServerHello echo still fails closed; TLS 1.2 ServerHello echo is
+                // permitted via `DfmOfferedSnapshot::offered_empty_session_ticket` (RFC 5077).
                 encoded_exts.push((u16::from(ExtensionType::SessionTicket), Vec::new()));
+                offered_empty_session_ticket = true;
             }
             DfmExtensionTemplate::SupportedVersions(versions) => {
                 let mut body = Vec::with_capacity(1 + versions.len() * 2);
@@ -1442,6 +1447,7 @@ pub(crate) fn build_client_hello(
         offered_tls12: plan.versions.tls12,
         offered_tls13: plan.versions.tls13,
         offered_renegotiation_scsv: plan.offered_renegotiation_scsv,
+        offered_empty_session_ticket,
         active_groups: plan.active_groups.clone(),
         active_sig_schemes: plan.active_sig_schemes.clone(),
         cert_compression_algs: plan.offered_cert_compression_algs.clone(),

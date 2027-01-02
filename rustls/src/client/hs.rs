@@ -931,13 +931,22 @@ impl State<ClientConnectionData> for ExpectServerHello {
             });
         }
 
-        // PRISMITM-DFM: In DFM mode only allow unsolicited RenegotiationInfo (65281) in TLS 1.2
-        // when CH1 actually offered TLS_EMPTY_RENEGOTIATION_INFO_SCSV.
+        // PRISMITM-DFM: In DFM mode only allow unsolicited RenegotiationInfo (65281) / SessionTicket (35)
+        // in TLS 1.2 when CH actually offered TLS_EMPTY_RENEGOTIATION_INFO_SCSV / EmptySessionTicket.
         #[cfg(feature = "dfm")]
         let allowed_unsolicited: &[ExtensionType] = match &cx.data.dfm_offered {
-            Some(dfm) if version == TLSv1_2 && dfm.offered_renegotiation_scsv => {
-                &[ExtensionType::RenegotiationInfo]
-            }
+            Some(dfm) if version == TLSv1_2 => match (
+                dfm.offered_renegotiation_scsv,
+                dfm.offered_empty_session_ticket,
+            ) {
+                (true, true) => &[
+                    ExtensionType::RenegotiationInfo,
+                    ExtensionType::SessionTicket,
+                ],
+                (true, false) => &[ExtensionType::RenegotiationInfo],
+                (false, true) => &[ExtensionType::SessionTicket],
+                (false, false) => &[],
+            },
             Some(_) => &[],
             None => &[ExtensionType::RenegotiationInfo],
         };
