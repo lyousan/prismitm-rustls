@@ -372,7 +372,8 @@ mod client_hello {
                     .map(|x| &x.master_secret.0[..]),
                 &self.config,
             )?;
-            if !self.previous_hello.is_some() {
+            // PRISMITM-DFM: Simplify !is_some() for Rust 1.95+ clippy::nonminimal_bool (#14).
+            if self.previous_hello.is_none() {
                 emit_fake_ccs(cx.common);
             }
 

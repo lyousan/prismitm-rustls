@@ -459,6 +459,8 @@ impl CompressionCache {
     }
 }
 
+// PRISMITM-DFM: Keep manual Default impl under no_std without Rust 1.95+ clippy::derivable_impls (#14).
+#[cfg_attr(not(feature = "std"), allow(clippy::derivable_impls))]
 impl Default for CompressionCache {
     fn default() -> Self {
         #[cfg(feature = "std")]

@@ -8,6 +8,7 @@
 //!   at 512 KiB (`524_288` B) before every allocation, requiring
 //!   `BrotliResult::ResultSuccess`, exact output length, and `available_in == 0`.
 
+#[cfg(feature = "zlib")]
 use crate::compress::DecompressionFailed;
 
 #[cfg(feature = "zlib")]

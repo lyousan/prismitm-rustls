@@ -13,7 +13,13 @@
 //!   types directly without pulling a second `rustls` crate from crates.io.
 //! - Omitted unused `early-data` (0-RTT) feature branches per ADR-0026 §1.
 //! - Adjusted `core`/`alloc` imports and docs to satisfy `rustls`'s `#![no_std]` and
-//!   `missing_docs` lints without altering the I/O state machine.
+//!   `missing_docs` lints.
+//! - Hardened I/O state-machine edge cases over upstream `0.26.5`:
+//!   - `poll_write` / `poll_write_vectored`: break out on zero-progress transport writes
+//!     (`WriteZero`) instead of looping or hanging indefinitely.
+//!   - `poll_read` (both client and server): removed the second speculative transport read
+//!     after partial plaintext progress so terminal errors (e.g. `ConnectionAborted` /
+//!     `ConnectionReset`) are preserved for the next poll instead of swallowed.
 
 use core::pin::Pin;
 use core::task::{Context, Poll};

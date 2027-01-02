@@ -1314,6 +1314,7 @@ impl ServerExtensions<'_> {
             early_data_ack,
             ticket_request,
             encrypted_client_hello_ack,
+            // PRISMITM-DFM: Preserve RFC 8449 record_size_limit in into_owned (#39).
             record_size_limit,
             unknown_extensions,
         }
@@ -1507,6 +1508,7 @@ impl HelloRetryRequestExtensions<'_> {
             supported_versions,
             encrypted_client_hello,
             order,
+            // PRISMITM-DFM: Preserve deferred RFC 8449 ext 28 presence flag in into_owned (#39).
             #[cfg(feature = "dfm")]
             has_record_size_limit,
         } = self;
@@ -1516,6 +1518,7 @@ impl HelloRetryRequestExtensions<'_> {
             supported_versions,
             encrypted_client_hello: encrypted_client_hello.map(|x| x.into_owned()),
             order,
+            // PRISMITM-DFM: Preserve deferred RFC 8449 ext 28 presence flag in into_owned (#39).
             #[cfg(feature = "dfm")]
             has_record_size_limit,
         }
@@ -1794,6 +1797,7 @@ impl CertificateExtensions<'_> {
     fn into_owned(self) -> CertificateExtensions<'static> {
         CertificateExtensions {
             status: self.status.map(|s| s.into_owned()),
+            // PRISMITM-DFM: Preserve deferred RFC 8449 ext 28 presence flag in into_owned (#39).
             #[cfg(feature = "dfm")]
             has_record_size_limit: self.has_record_size_limit,
         }

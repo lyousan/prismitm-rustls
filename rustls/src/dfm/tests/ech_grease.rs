@@ -462,6 +462,12 @@ fn l2_ech_grease_wire_alignment_hrr_reuse_and_invalid_params() {
             enc_len: 32,
             payload_len: 144,
         },
+        DfmEchGreaseSpec {
+            kdf_id: 0x0001,
+            aead_id: 0xffff, // RFC 9180 EXPORT_ONLY
+            enc_len: 32,
+            payload_len: 144,
+        },
     ];
     for bad in invalid_specs {
         let mut p = minimal_tls13_dfm_profile();

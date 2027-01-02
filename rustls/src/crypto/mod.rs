@@ -316,6 +316,8 @@ See the documentation of the CryptoProvider type for more information.
     /// (<https://www.rfc-editor.org/info/rfc9001#name-initial-secrets>).
     pub(crate) fn quic_initial(&self) -> Result<quic::Suite, Error> {
         for cs in &self.cipher_suites {
+            // PRISMITM-DFM: Only Tls13 variant exists when tls12 feature is disabled (#14).
+            #[cfg_attr(not(feature = "tls12"), allow(irrefutable_let_patterns))]
             let SupportedCipherSuite::Tls13(cs) = cs else {
                 continue;
             };

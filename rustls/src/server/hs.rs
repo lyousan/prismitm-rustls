@@ -352,10 +352,11 @@ impl ExpectClientHello {
         let tls13_enabled = self
             .config
             .supports_version(ProtocolVersion::TLSv1_3, cx.common.protocol);
+        // PRISMITM-DFM: Simplify !is_some() for Rust 1.95+ clippy::nonminimal_bool (#14).
         let tls12_enabled = self
             .config
             .supports_version(ProtocolVersion::TLSv1_2, cx.common.protocol)
-            && !self.previous_hello.is_some();
+            && self.previous_hello.is_none();
 
         // Are we doing TLS1.3?
         let version = if let Some(versions) = &client_hello.supported_versions {

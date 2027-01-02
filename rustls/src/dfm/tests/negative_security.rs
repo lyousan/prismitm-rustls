@@ -399,9 +399,9 @@ fn r1_dfm_trace_redacts_connection_material() {
     let sid = SessionId::random(cfg.crypto_provider().secure_random).unwrap();
     let built = crate::dfm::engine::build_client_hello(
         &p,
+        &plan,
         &state,
         &cfg,
-        crate::common_state::Protocol::Tcp,
         &ServerName::try_from("localhost").unwrap(),
         &sid,
         &crate::msgs::handshake::ClientExtensionsInput::default(),

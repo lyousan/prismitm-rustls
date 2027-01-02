@@ -771,6 +771,19 @@ impl KeyScheduleSuite {
         common
             .record_layer
             .set_message_decrypter(self.derive_decrypter(secret));
+        // PRISMITM-DFM: Supply RFC 8446 AEAD tag length directly from the negotiated suite so
+        // inbound RFC 8449 RSL enforcement does not query the outbound encrypter (#30).
+        #[cfg(feature = "dfm")]
+        common
+            .record_layer
+            .set_inbound_tls13_tag_len(match self.suite.common.suite {
+                crate::enums::CipherSuite::TLS13_AES_128_GCM_SHA256
+                | crate::enums::CipherSuite::TLS13_AES_256_GCM_SHA384
+                | crate::enums::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
+                | crate::enums::CipherSuite::TLS13_AES_128_CCM_SHA256 => Some(16),
+                crate::enums::CipherSuite::TLS13_AES_128_CCM_8_SHA256 => Some(8),
+                _ => None,
+            });
     }
 
     fn derive_decrypter(&self, secret: &OkmBlock) -> Box<dyn MessageDecrypter> {

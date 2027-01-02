@@ -324,11 +324,14 @@ pub(crate) fn validate_alpn_protocols(alpn_protocols: &[Vec<u8>]) -> Result<(), 
     Ok(())
 }
 
+/// RFC 9180 §7.3 HPKE `Export-only` AEAD ID (forbidden in ECH `HpkeSymmetricCipherSuite`).
+const HPKE_AEAD_EXPORT_ONLY: u16 = 0xffff;
+
 fn generate_ech_grease_body(
     spec: DfmEchGreaseSpec,
     secure_random: &dyn SecureRandom,
 ) -> Result<Vec<u8>, Error> {
-    if spec.kdf_id == 0 || spec.aead_id == 0 {
+    if spec.kdf_id == 0 || spec.aead_id == 0 || spec.aead_id == HPKE_AEAD_EXPORT_ONLY {
         return Err(DfmError::InvalidProfile("invalid ECH GREASE cipher suite").into());
     }
     if spec.payload_len == 0 || spec.payload_len > MAX_ECH_GREASE_PAYLOAD_LEN {
@@ -478,6 +481,7 @@ pub(crate) fn validate_profile(
                     DfmExtensionTemplate::EchGrease(spec)
                         if spec.kdf_id == 0
                             || spec.aead_id == 0
+                            || spec.aead_id == HPKE_AEAD_EXPORT_ONLY
                             || spec.payload_len == 0
                             || spec.payload_len > MAX_ECH_GREASE_PAYLOAD_LEN
                             || spec.enc_len > MAX_ECH_GREASE_ENC_LEN =>
@@ -988,9 +992,9 @@ pub(crate) fn start_initial_key_shares(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_client_hello(
     profile: &DfmProfile,
+    plan: &ValidatedDfmPlan,
     state: &DfmConnectionState,
     config: &ClientConfig,
-    protocol: Protocol,
     server_name: &ServerName<'_>,
     session_id: &SessionId,
     extra_exts: &ClientExtensionsInput<'_>,
@@ -998,8 +1002,6 @@ pub(crate) fn build_client_hello(
     retry_cookie: Option<&PayloadU16<NonEmpty>>,
     hrr_changed_group: bool,
 ) -> Result<BuiltDfmClientHello, Error> {
-    let plan = validate_profile(profile, config, protocol)?;
-
     // 1. Finalize cipher suites in exact template order and verify final uniqueness.
     let mut cipher_suites = Vec::with_capacity(profile.cipher_suites.len());
     let mut final_suites: BTreeSet<u16> = BTreeSet::new();
@@ -1440,10 +1442,10 @@ pub(crate) fn build_client_hello(
         offered_tls12: plan.versions.tls12,
         offered_tls13: plan.versions.tls13,
         offered_renegotiation_scsv: plan.offered_renegotiation_scsv,
-        active_groups: plan.active_groups,
-        active_sig_schemes: plan.active_sig_schemes,
-        cert_compression_algs: plan.offered_cert_compression_algs,
-        alps: plan.offered_alps,
+        active_groups: plan.active_groups.clone(),
+        active_sig_schemes: plan.active_sig_schemes.clone(),
+        cert_compression_algs: plan.offered_cert_compression_algs.clone(),
+        alps: plan.offered_alps.clone(),
         offered_record_size_limit: plan.offered_record_size_limit,
     };
 

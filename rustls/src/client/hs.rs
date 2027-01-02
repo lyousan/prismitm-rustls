@@ -83,9 +83,11 @@ pub(super) struct ClientHelloInput {
     pub(super) session_id: SessionId,
     pub(super) server_name: ServerName<'static>,
     pub(super) prev_ech_ext: Option<EncryptedClientHello>,
-    // PRISMITM-DFM: Per-connection GREASE and ECH GREASE state reused across HRR CH1 -> CH2.
+    // PRISMITM-DFM: Per-connection GREASE/ECH state and validated profile plan reused across CH1 -> HRR CH2 (#16).
     #[cfg(feature = "dfm")]
     pub(super) dfm_state: Option<crate::dfm::DfmConnectionState>,
+    #[cfg(feature = "dfm")]
+    pub(super) dfm_plan: Option<crate::dfm::engine::ValidatedDfmPlan>,
 }
 
 impl ClientHelloInput {
@@ -95,10 +97,10 @@ impl ClientHelloInput {
         cx: &mut ClientContext<'_>,
         config: Arc<ClientConfig>,
     ) -> Result<Self, Error> {
-        // PRISMITM-DFM: Validate profile, disable resumption/0-RTT, and draw fresh per-connection state.
+        // PRISMITM-DFM: Validate profile once, disable resumption/0-RTT, and draw fresh per-connection state (#16).
         #[cfg(feature = "dfm")]
         if let Some(profile) = config.dfm_profile.as_deref() {
-            let _ = crate::dfm::engine::validate_profile(profile, &config, cx.common.protocol)?;
+            let dfm_plan = crate::dfm::engine::validate_profile(profile, &config, cx.common.protocol)?;
             let session_id = match profile.session_id_mode {
                 crate::dfm::DfmSessionIdMode::Empty => SessionId::empty(),
                 crate::dfm::DfmSessionIdMode::Random32 => {
@@ -123,6 +125,7 @@ impl ClientHelloInput {
                 server_name,
                 prev_ech_ext: None,
                 dfm_state: Some(dfm_state),
+                dfm_plan: Some(dfm_plan),
                 config,
             });
         }
@@ -178,9 +181,11 @@ impl ClientHelloInput {
             session_id,
             server_name,
             prev_ech_ext: None,
-            // PRISMITM-DFM: Non-DFM connections carry no DFM state.
+            // PRISMITM-DFM: Non-DFM connections carry no DFM state or plan.
             #[cfg(feature = "dfm")]
             dfm_state: None,
+            #[cfg(feature = "dfm")]
+            dfm_plan: None,
             config,
         })
     }
@@ -199,13 +204,11 @@ impl ClientHelloInput {
             transcript_buffer.set_client_auth_enabled();
         }
 
-        // PRISMITM-DFM: Generate all templated active TLS 1.3 key shares before emitting CH1.
+        // PRISMITM-DFM: Generate all templated active TLS 1.3 key shares using cached plan before emitting CH1 (#16).
         #[cfg(feature = "dfm")]
-        if let Some(profile) = self.config.dfm_profile.as_deref() {
-            let plan =
-                crate::dfm::engine::validate_profile(profile, &self.config, cx.common.protocol)?;
+        if let Some(plan) = self.dfm_plan.as_ref() {
             let dfm_key_shares = crate::dfm::engine::start_initial_key_shares(
-                &plan,
+                plan,
                 &self.config,
                 &mut cx.common.kx_state,
             )?;
@@ -276,15 +279,16 @@ fn emit_client_hello_for_retry(
 ) -> NextStateOrError<'static> {
     // PRISMITM-DFM: Finalize exact-order suites, extensions, GREASE, L2 slots, and RFC 7685 Padding.
     #[cfg(feature = "dfm")]
-    if let (Some(profile), Some(dfm_state)) = (
+    if let (Some(profile), Some(dfm_plan), Some(dfm_state)) = (
         input.config.dfm_profile.as_deref(),
+        input.dfm_plan.as_ref(),
         input.dfm_state.as_ref(),
     ) {
         let built = crate::dfm::engine::build_client_hello(
             profile,
+            dfm_plan,
             dfm_state,
             &input.config,
-            cx.common.protocol,
             &input.server_name,
             &input.session_id,
             &extra_exts,
@@ -306,6 +310,16 @@ fn emit_client_hello_for_retry(
         input.hello.sent_extensions = built.sent_extensions;
         input.hello.offered_cipher_suites = built.cipher_suites.clone();
         input.hello.offered_cert_compression = built.offered_cert_compression;
+        // PRISMITM-DFM: Enable inbound RSL tracking strictly when this CH actually offers ext 28 (#30).
+        if built
+            .snapshot
+            .offered_record_size_limit
+            .is_some()
+        {
+            cx.common
+                .record_layer
+                .enable_inbound_record_size_limit_tracking();
+        }
         cx.data.dfm_offered = Some(built.snapshot);
 
         let chp_payload = ClientHelloPayload {
@@ -836,7 +850,7 @@ impl State<ClientConnectionData> for ExpectServerHello {
         let server_hello =
             require_handshake_msg!(m, HandshakeType::ServerHello, HandshakePayload::ServerHello)?;
         // PRISMITM-DFM: Log only redacted ServerHello metadata at TRACE when DfmProfile is active (R1).
-        #[cfg(feature = "dfm")]
+        #[cfg(all(feature = "dfm", feature = "logging"))]
         if self.input.config.dfm_profile.is_some() {
             trace!(
                 "We got DFM ServerHello (legacy_version={:?}, selected_version={:?}, cipher_suite={:?}, session_id_len={})",
@@ -848,7 +862,7 @@ impl State<ClientConnectionData> for ExpectServerHello {
         } else {
             trace!("We got ServerHello {server_hello:#?}");
         }
-        #[cfg(not(feature = "dfm"))]
+        #[cfg(not(all(feature = "dfm", feature = "logging")))]
         trace!("We got ServerHello {server_hello:#?}");
 
         use crate::ProtocolVersion::{TLSv1_2, TLSv1_3};
@@ -1188,7 +1202,7 @@ impl ExpectServerHelloOrHelloRetryRequest {
             HandshakePayload::HelloRetryRequest
         )?;
         // PRISMITM-DFM: Log only redacted HRR metadata at TRACE when DfmProfile is active (R1).
-        #[cfg(feature = "dfm")]
+        #[cfg(all(feature = "dfm", feature = "logging"))]
         if self
             .next
             .input
@@ -1207,7 +1221,7 @@ impl ExpectServerHelloOrHelloRetryRequest {
         } else {
             trace!("Got HRR {hrr:?}");
         }
-        #[cfg(not(feature = "dfm"))]
+        #[cfg(not(all(feature = "dfm", feature = "logging")))]
         trace!("Got HRR {hrr:?}");
 
         cx.common.check_aligned_handshake()?;

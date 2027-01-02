@@ -683,7 +683,7 @@ impl State<ClientConnectionData> for ExpectEncryptedExtensions {
             HandshakePayload::EncryptedExtensions
         )?;
         // PRISMITM-DFM: Log only redacted EncryptedExtensions metadata when DfmProfile is active (R1).
-        #[cfg(feature = "dfm")]
+        #[cfg(all(feature = "dfm", feature = "logging"))]
         if self.config.dfm_profile.is_some() {
             debug!(
                 "TLS1.3 DFM encrypted extensions (has_server_name={}, has_alpn={}, has_ech_ack={}, unknown_count={})",
@@ -696,7 +696,7 @@ impl State<ClientConnectionData> for ExpectEncryptedExtensions {
         } else {
             debug!("TLS1.3 encrypted extensions: {exts:?}");
         }
-        #[cfg(not(feature = "dfm"))]
+        #[cfg(not(all(feature = "dfm", feature = "logging")))]
         debug!("TLS1.3 encrypted extensions: {exts:?}");
         self.transcript.add_message(&m);
 
@@ -1141,7 +1141,7 @@ impl State<ClientConnectionData> for ExpectCertificateRequest {
         )?;
         self.transcript.add_message(&m);
         // PRISMITM-DFM: Log only redacted CertificateRequest metadata when DfmProfile is active (R1).
-        #[cfg(feature = "dfm")]
+        #[cfg(all(feature = "dfm", feature = "logging"))]
         if self.config.dfm_profile.is_some() {
             debug!(
                 "Got DFM CertificateRequest (context_len={}, sigschemes={}, authorities={})",
@@ -1160,7 +1160,7 @@ impl State<ClientConnectionData> for ExpectCertificateRequest {
         } else {
             debug!("Got CertificateRequest {certreq:?}");
         }
-        #[cfg(not(feature = "dfm"))]
+        #[cfg(not(all(feature = "dfm", feature = "logging")))]
         debug!("Got CertificateRequest {certreq:?}");
 
         // Fortunately the problems here in TLS1.2 and prior are corrected in
@@ -1540,7 +1540,7 @@ impl State<ClientConnectionData> for ExpectCertificateVerify<'_> {
         )?;
 
         // PRISMITM-DFM: Log only redacted server cert chain metadata when DfmProfile is active (R1).
-        #[cfg(feature = "dfm")]
+        #[cfg(all(feature = "dfm", feature = "logging"))]
         if self.config.dfm_profile.is_some() {
             trace!(
                 "Server cert chain (certs={})",
@@ -1549,7 +1549,7 @@ impl State<ClientConnectionData> for ExpectCertificateVerify<'_> {
         } else {
             trace!("Server cert is {:?}", self.server_cert.cert_chain);
         }
-        #[cfg(not(feature = "dfm"))]
+        #[cfg(not(all(feature = "dfm", feature = "logging")))]
         trace!("Server cert is {:?}", self.server_cert.cert_chain);
 
         // 1. Verify the certificate chain.
@@ -1913,6 +1913,19 @@ impl ExpectTraffic {
         cx: &mut KernelContext<'_>,
         nst: &NewSessionTicketPayloadTls13,
     ) -> Result<(), Error> {
+        // PRISMITM-DFM: Enforce DFM statelessness and reject misplaced RFC 8449 ext 28 even when
+        // TLS 1.3 NewSessionTicket is delivered through KernelConnection (#37).
+        #[cfg(feature = "dfm")]
+        if self.config.dfm_profile.is_some() {
+            if nst.extensions.has_record_size_limit {
+                return Err(crate::dfm::DfmError::MisplacedRecordSizeLimit(
+                    HandshakeType::NewSessionTicket,
+                )
+                .into());
+            }
+            return Ok(());
+        }
+
         let secret = self
             .resumption
             .derive_ticket_psk(&nst.nonce.0);

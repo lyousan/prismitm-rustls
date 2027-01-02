@@ -1142,3 +1142,99 @@ fn rsl_misplaced_ext28_in_certificate() {
         Some(crate::AlertDescription::DecodeError)
     );
 }
+
+#[test]
+fn dfm_kernel_connection_nst_stays_stateless_and_rejects_misplaced_rsl() {
+    use crate::client::UnbufferedClientConnection;
+    use crate::unbuffered::{ConnectionState, UnbufferedStatus};
+
+    let mut p = minimal_tls13_dfm_profile();
+    p.extensions
+        .push(DfmExtensionTemplate::RecordSizeLimit(4096));
+    let mut cfg = ClientConfig::builder_with_provider(default_provider().into())
+        .with_protocol_versions(&[&version::TLS13])
+        .unwrap()
+        .with_root_certificates(ecdsa_p256_roots())
+        .with_no_client_auth();
+    cfg.enable_secret_extraction = true;
+    let store = Arc::new(crate::client::ClientSessionMemoryCache::new(16));
+    cfg.resumption = crate::client::Resumption::store(store.clone());
+    cfg.dfm_profile = Some(Arc::new(p));
+
+    let mut client = UnbufferedClientConnection::new(
+        Arc::new(cfg),
+        ServerName::try_from("localhost").unwrap(),
+    )
+    .unwrap();
+    let mut server =
+        ServerConnection::new(make_server_config(default_provider(), &[&version::TLS13])).unwrap();
+
+    let mut incoming = Vec::new();
+    let mut out_buf = vec![0u8; 32 * 1024];
+    loop {
+        let UnbufferedStatus { discard, state } = client.process_tls_records(&mut incoming);
+        let done = match state.unwrap() {
+            ConnectionState::EncodeTlsData(mut enc) => {
+                let n = enc.encode(&mut out_buf).unwrap();
+                server
+                    .read_tls(&mut &out_buf[..n])
+                    .unwrap();
+                server.process_new_packets().unwrap();
+                server.write_tls(&mut incoming).unwrap();
+                false
+            }
+            ConnectionState::TransmitTlsData(xmit) => {
+                xmit.done();
+                false
+            }
+            ConnectionState::BlockedHandshake => {
+                server.write_tls(&mut incoming).unwrap();
+                false
+            }
+            ConnectionState::WriteTraffic(_) | ConnectionState::ReadTraffic(_) => true,
+            other => panic!("unexpected unbuffered state: {other:?}"),
+        };
+        incoming.drain(..discard);
+        if done {
+            break;
+        }
+    }
+
+    let (_secrets, mut kconn) = client
+        .dangerous_into_kernel_connection()
+        .unwrap();
+
+    // 1. Valid NST payload is ignored without caching any ticket (DFM statelessness).
+    let mut valid_nst = Vec::new();
+    3600u32.encode(&mut valid_nst); // lifetime
+    1u32.encode(&mut valid_nst); // age_add
+    1u8.encode(&mut valid_nst); // nonce len
+    valid_nst.push(0xaa);
+    4u16.encode(&mut valid_nst); // ticket len
+    valid_nst.extend_from_slice(&[1, 2, 3, 4]);
+    0u16.encode(&mut valid_nst); // empty extensions
+    kconn
+        .handle_new_session_ticket(&valid_nst)
+        .expect("DFM KernelConnection must accept valid NST without error");
+    assert!(
+        crate::client::ClientSessionStore::take_tls13_ticket(
+            store.as_ref(),
+            &ServerName::try_from("localhost").unwrap(),
+        )
+        .is_none(),
+        "DFM KernelConnection must remain stateless and not store TLS 1.3 tickets"
+    );
+
+    // 2. NST carrying misplaced RFC 8449 ext 28 is rejected with MisplacedRecordSizeLimit.
+    let mut bad_nst = valid_nst[..valid_nst.len() - 2].to_vec();
+    6u16.encode(&mut bad_nst); // extensions len = 2B type + 2B len + 2B value
+    28u16.encode(&mut bad_nst);
+    2u16.encode(&mut bad_nst);
+    512u16.encode(&mut bad_nst);
+    assert_eq!(
+        kconn.handle_new_session_ticket(&bad_nst),
+        Err(Error::Dfm(DfmError::MisplacedRecordSizeLimit(
+            crate::HandshakeType::NewSessionTicket
+        )))
+    );
+}
