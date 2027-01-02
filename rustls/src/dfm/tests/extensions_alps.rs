@@ -1313,3 +1313,381 @@ fn l2_alps_17613_and_17513_ee_consumption_and_negatives() {
         }
     }
 }
+
+#[test]
+fn issue50_tls12_empty_session_ticket_rfc5077_compat_and_zero_resumption() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::client::{ClientSessionStore, Resumption};
+    use crate::msgs::enums::AlertLevel;
+    use crate::msgs::persist;
+    use crate::{AlertDescription, ContentType, HandshakeKind, InvalidMessage};
+
+    #[derive(Debug, Default)]
+    struct RecordingSessionStore {
+        set_tls12: AtomicUsize,
+        get_tls12: AtomicUsize,
+        remove_tls12: AtomicUsize,
+        insert_tls13: AtomicUsize,
+        take_tls13: AtomicUsize,
+        set_kx_hint: AtomicUsize,
+    }
+
+    impl ClientSessionStore for RecordingSessionStore {
+        fn set_kx_hint(&self, _: ServerName<'static>, _: NamedGroup) {
+            self.set_kx_hint
+                .fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn kx_hint(&self, _: &ServerName<'_>) -> Option<NamedGroup> {
+            None
+        }
+
+        fn set_tls12_session(
+            &self,
+            _: ServerName<'static>,
+            _: persist::Tls12ClientSessionValue,
+        ) {
+            self.set_tls12
+                .fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn tls12_session(&self, _: &ServerName<'_>) -> Option<persist::Tls12ClientSessionValue> {
+            self.get_tls12
+                .fetch_add(1, Ordering::Relaxed);
+            None
+        }
+
+        fn remove_tls12_session(&self, _: &ServerName<'static>) {
+            self.remove_tls12
+                .fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn insert_tls13_ticket(
+            &self,
+            _: ServerName<'static>,
+            _: persist::Tls13ClientSessionValue,
+        ) {
+            self.insert_tls13
+                .fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn take_tls13_ticket(
+            &self,
+            _: &ServerName<'static>,
+        ) -> Option<persist::Tls13ClientSessionValue> {
+            self.take_tls13
+                .fetch_add(1, Ordering::Relaxed);
+            None
+        }
+    }
+
+    let make_tls12_ticket_server = || {
+        let (certs, key) = ecdsa_p256_server_cert_and_key();
+        let mut cfg = ServerConfig::builder_with_provider(default_provider().into())
+            .with_protocol_versions(&[&version::TLS12])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap();
+        cfg.ticketer = crate::crypto::ring::Ticketer::new().unwrap();
+        Arc::new(cfg)
+    };
+
+    let make_tls12_profile = |offer_scsv: bool, offer_empty_ticket: bool| {
+        let mut cipher_suites = vec![DfmCipherSuiteEntry::Suite(
+            CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        )];
+        if offer_scsv {
+            cipher_suites.push(DfmCipherSuiteEntry::Suite(
+                CipherSuite::TLS_EMPTY_RENEGOTIATION_INFO_SCSV,
+            ));
+        }
+        let mut extensions = vec![
+            DfmExtensionTemplate::ServerName,
+            DfmExtensionTemplate::ExtendedMasterSecret,
+            DfmExtensionTemplate::SupportedGroups(vec![DfmNamedGroupEntry::Group(
+                NamedGroup::X25519,
+            )]),
+            DfmExtensionTemplate::EcPointFormats(vec![ECPointFormat::Uncompressed]),
+            DfmExtensionTemplate::SignatureAlgorithms(vec![DfmSignatureSchemeEntry::Scheme(
+                SignatureScheme::ECDSA_NISTP256_SHA256,
+            )]),
+        ];
+        if offer_empty_ticket {
+            extensions.push(DfmExtensionTemplate::EmptySessionTicket);
+        }
+        DfmProfile {
+            session_id_mode: DfmSessionIdMode::Empty,
+            cipher_suites,
+            extensions,
+        }
+    };
+
+    let assert_fatal_alert = |client: &mut ClientConnection, expected: AlertDescription| {
+        let mut alert_wire = Vec::new();
+        client.write_tls(&mut alert_wire).unwrap();
+        let alerts: Vec<_> = parse_tls_records(&alert_wire)
+            .into_iter()
+            .filter_map(|m| match m.payload {
+                MessagePayload::Alert(a) => Some((a.level, a.description)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(alerts, vec![(AlertLevel::Fatal, expected)]);
+    };
+
+    // P01 + C-02: Real TLS 1.2 server with RFC 5077 Ticketer echoes session_ticket_ack +
+    // sends NewSessionTicket; client completes full handshake twice with zero session storage,
+    // covering both offered_renegotiation_scsv = false and true.
+    let server_cfg = make_tls12_ticket_server();
+    for offer_scsv in [false, true] {
+        let store = Arc::new(RecordingSessionStore::default());
+        let mut cfg = ClientConfig::builder_with_provider(default_provider().into())
+            .with_protocol_versions(&[&version::TLS12])
+            .unwrap()
+            .with_root_certificates(ecdsa_p256_roots())
+            .with_no_client_auth();
+        cfg.resumption = Resumption::store(store.clone());
+        cfg.dfm_profile = Some(Arc::new(make_tls12_profile(offer_scsv, true)));
+        let client_cfg = Arc::new(cfg);
+
+        for attempt in 0..2 {
+            let mut client = ClientConnection::new(
+                client_cfg.clone(),
+                ServerName::try_from("localhost").unwrap(),
+            )
+            .unwrap();
+            let mut server = ServerConnection::new(server_cfg.clone()).unwrap();
+
+            let _ch = transfer_client_to_server(&mut client, &mut server).unwrap();
+            let sh_flight = transfer_server_to_client(&mut server, &mut client).unwrap();
+            let sh = extract_server_hello(&sh_flight);
+            assert!(
+                sh.session_ticket_ack.is_some(),
+                "real TLS 1.2 ticket server must echo session_ticket_ack (offer_scsv={offer_scsv}, attempt={attempt})"
+            );
+            assert_eq!(
+                sh.renegotiation_info.is_some(),
+                offer_scsv,
+                "renegotiation_info echo must match SCSV offer"
+            );
+
+            // Client sends CKE+CCS+Finished; server replies with plaintext NewSessionTicket + CCS + encrypted Finished.
+            let _client_fin = transfer_client_to_server(&mut client, &mut server).unwrap();
+            let server_fin = transfer_server_to_client(&mut server, &mut client).unwrap();
+            let mut fin_reader = Reader::init(&server_fin);
+            let first_rec = OutboundOpaqueMessage::read(&mut fin_reader)
+                .unwrap()
+                .into_plain_message();
+            let first_msg = Message::try_from(first_rec).unwrap();
+            assert!(
+                matches!(
+                    first_msg.payload,
+                    MessagePayload::Handshake {
+                        parsed: HandshakeMessagePayload(HandshakePayload::NewSessionTicket(_)),
+                        ..
+                    }
+                ),
+                "real TLS 1.2 ticket server must send NewSessionTicket before CCS"
+            );
+            assert!(!client.is_handshaking());
+            assert!(!server.is_handshaking());
+            assert_eq!(client.protocol_version(), Some(ProtocolVersion::TLSv1_2));
+            assert_eq!(client.handshake_kind(), Some(HandshakeKind::Full));
+            assert_bidirectional_app_data(&mut client, &mut server);
+        }
+
+        assert_eq!(store.set_tls12.load(Ordering::Relaxed), 0);
+        assert_eq!(store.get_tls12.load(Ordering::Relaxed), 0);
+        assert_eq!(store.remove_tls12.load(Ordering::Relaxed), 0);
+        assert_eq!(store.insert_tls13.load(Ordering::Relaxed), 0);
+        assert_eq!(store.take_tls13.load(Ordering::Relaxed), 0);
+        assert_eq!(store.set_kx_hint.load(Ordering::Relaxed), 0);
+    }
+
+    // Negative 1: TLS 1.2 DFM without EmptySessionTicket MUST still reject ServerHello ext 35
+    // (both with offered_renegotiation_scsv = false and true).
+    for offer_scsv in [false, true] {
+        let cfg = make_dfm_client_config(
+            default_provider(),
+            &[&version::TLS12],
+            make_tls12_profile(offer_scsv, false),
+            Vec::new(),
+        );
+        let mut client =
+            ClientConnection::new(cfg, ServerName::try_from("localhost").unwrap()).unwrap();
+        let mut ch_wire = Vec::new();
+        client.write_tls(&mut ch_wire).unwrap();
+        let ch = parse_raw_client_hello(&ch_wire);
+        let sh_wire = build_raw_server_hello_with_extra_ext(
+            &ch.session_id,
+            CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+            false,
+            None,
+            u16::from(ExtensionType::SessionTicket),
+            &[],
+        );
+        client
+            .read_tls(&mut sh_wire.as_slice())
+            .unwrap();
+        assert_eq!(
+            client.process_new_packets(),
+            Err(Error::PeerMisbehaved(
+                PeerMisbehaved::UnsolicitedServerHelloExtension
+            )),
+            "TLS 1.2 SH echoing ext 35 without EmptySessionTicket must fail (offer_scsv={offer_scsv})"
+        );
+        assert_fatal_alert(&mut client, AlertDescription::UnsupportedExtension);
+    }
+
+    // Negative 2: TLS 1.2 DFM offering EmptySessionTicket (without RenegotiationInfo/SCSV)
+    // MUST still reject unsolicited RenegotiationInfo (65281).
+    {
+        let cfg = make_dfm_client_config(
+            default_provider(),
+            &[&version::TLS12],
+            make_tls12_profile(false, true),
+            Vec::new(),
+        );
+        let mut client =
+            ClientConnection::new(cfg, ServerName::try_from("localhost").unwrap()).unwrap();
+        let mut ch_wire = Vec::new();
+        client.write_tls(&mut ch_wire).unwrap();
+        let ch = parse_raw_client_hello(&ch_wire);
+        let sh_wire = build_raw_server_hello_with_extra_ext(
+            &ch.session_id,
+            CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+            false,
+            None,
+            u16::from(ExtensionType::RenegotiationInfo),
+            &[0x00],
+        );
+        client
+            .read_tls(&mut sh_wire.as_slice())
+            .unwrap();
+        assert_eq!(
+            client.process_new_packets(),
+            Err(Error::PeerMisbehaved(
+                PeerMisbehaved::UnsolicitedServerHelloExtension
+            )),
+        );
+        assert_fatal_alert(&mut client, AlertDescription::UnsupportedExtension);
+    }
+
+    // P02: TLS 1.3 ServerHello echoing ext 35 when CH offered EmptySessionTicket MUST still
+    // fail closed with UnsolicitedServerHelloExtension + fatal UnsupportedExtension alert.
+    {
+        let cfg = make_dfm_client_config(
+            default_provider(),
+            crate::DEFAULT_VERSIONS,
+            chrome_159_synthetic_profile(),
+            vec![b"h2".to_vec()],
+        );
+        let mut client =
+            ClientConnection::new(cfg, ServerName::try_from("localhost").unwrap()).unwrap();
+        let mut ch_wire = Vec::new();
+        client.write_tls(&mut ch_wire).unwrap();
+        let ch = parse_raw_client_hello(&ch_wire);
+        assert_eq!(
+            ch.ext(u16::from(ExtensionType::SessionTicket)),
+            Some(&[][..])
+        );
+        let sh_wire = build_raw_server_hello_with_extra_ext(
+            &ch.session_id,
+            CipherSuite::TLS13_AES_128_GCM_SHA256,
+            true,
+            Some((NamedGroup::X25519, &[0x77; 32])),
+            u16::from(ExtensionType::SessionTicket),
+            &[],
+        );
+        client
+            .read_tls(&mut sh_wire.as_slice())
+            .unwrap();
+        assert_eq!(
+            client.process_new_packets(),
+            Err(Error::PeerMisbehaved(
+                PeerMisbehaved::UnsolicitedServerHelloExtension
+            )),
+        );
+        assert_fatal_alert(&mut client, AlertDescription::UnsupportedExtension);
+    }
+
+    // Boundary 1: Non-empty SessionTicket (ext 35) payload in TLS 1.2 ServerHello MUST fail decode.
+    {
+        let cfg = make_dfm_client_config(
+            default_provider(),
+            &[&version::TLS12],
+            make_tls12_profile(false, true),
+            Vec::new(),
+        );
+        let mut client =
+            ClientConnection::new(cfg, ServerName::try_from("localhost").unwrap()).unwrap();
+        let mut ch_wire = Vec::new();
+        client.write_tls(&mut ch_wire).unwrap();
+        let ch = parse_raw_client_hello(&ch_wire);
+        let sh_wire = build_raw_server_hello_with_extra_ext(
+            &ch.session_id,
+            CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+            false,
+            None,
+            u16::from(ExtensionType::SessionTicket),
+            &[0x01],
+        );
+        client
+            .read_tls(&mut sh_wire.as_slice())
+            .unwrap();
+        assert_eq!(
+            client.process_new_packets(),
+            Err(Error::InvalidMessage(InvalidMessage::TrailingData("Empty"))),
+        );
+        assert_fatal_alert(&mut client, AlertDescription::DecodeError);
+    }
+
+    // Boundary 2: TLS 1.2 server echoes ext 35 in ServerHello but omits NewSessionTicket before CCS
+    // -> rejected with InappropriateMessage (RFC 5077 §3.3 ExpectNewTicket state machine enforced).
+    {
+        let cfg = make_dfm_client_config(
+            default_provider(),
+            &[&version::TLS12],
+            make_tls12_profile(false, true),
+            Vec::new(),
+        );
+        let mut client =
+            ClientConnection::new(cfg, ServerName::try_from("localhost").unwrap()).unwrap();
+        let mut server = ServerConnection::new(server_cfg).unwrap();
+
+        let _ = transfer_client_to_server(&mut client, &mut server).unwrap();
+        let _ = transfer_server_to_client(&mut server, &mut client).unwrap();
+        let _ = transfer_client_to_server(&mut client, &mut server).unwrap();
+
+        let mut server_fin = Vec::new();
+        while server.wants_write() {
+            server.write_tls(&mut server_fin).unwrap();
+        }
+        // Strip the NewSessionTicket record and feed ChangeCipherSpec directly.
+        let mut reader = Reader::init(&server_fin);
+        let mut stripped = Vec::new();
+        let mut dropped_nst = false;
+        while reader.any_left() {
+            let opaque = OutboundOpaqueMessage::read(&mut reader).unwrap();
+            if !dropped_nst && opaque.typ == ContentType::Handshake {
+                dropped_nst = true;
+                continue;
+            }
+            stripped.extend_from_slice(&opaque.encode());
+        }
+        assert!(dropped_nst);
+
+        client
+            .read_tls(&mut stripped.as_slice())
+            .unwrap();
+        assert!(matches!(
+            client.process_new_packets(),
+            Err(Error::InappropriateMessage {
+                got_type: ContentType::ChangeCipherSpec,
+                ..
+            })
+        ));
+    }
+}
