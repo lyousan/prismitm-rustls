@@ -22,8 +22,9 @@ done
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-# Enforce strict offline mode across cargo metadata/build/doc/check/test.
+# Enforce strict offline mode across cargo metadata/build/doc/check/test and forbid rustup auto-install.
 export CARGO_NET_OFFLINE=true
+export RUSTUP_AUTO_INSTALL=0
 
 echo "== 1) Workspace members (expect 12 including provider crates) =="
 MEMBERS="$(python3 admin/all-workspace-members)"
@@ -77,9 +78,12 @@ echo "== 5) MSRV checks (run installed toolchains, skip missing honestly) =="
 run_if_installed() {
   local ver="$1"
   shift
-  if rustup toolchain list | grep -qE "^${ver}(\.|-|$)"; then
-    echo "Checking Rust +$ver ..."
-    cargo "+${ver}" "$@"
+  local ver_re tc
+  ver_re="$(printf '%s' "$ver" | sed 's/\./\\./g')"
+  tc="$(rustup toolchain list | awk '{print $1}' | grep -E "^${ver_re}(\.|-|$)" | head -n 1 || true)"
+  if [[ -n "$tc" ]]; then
+    echo "Checking Rust $tc ..."
+    rustup run "$tc" cargo "$@"
   else
     echo "[SKIP] toolchain $ver not installed locally"
   fi
