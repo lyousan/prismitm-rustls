@@ -1025,6 +1025,11 @@ impl io::Write for TestNonBlockIo {
 
 impl Drop for TestNonBlockIo {
     fn drop(&mut self) {
+        // avoid aborting on a double panic, which would hide the original failure
+        if std::thread::panicking() {
+            return;
+        }
+
         // ensure the object was exhausted as expected
         assert!(self.reads.is_empty());
         assert!(self.writes.is_empty());
@@ -1432,12 +1437,16 @@ impl RawTls {
 
         let encrypter = match (tx_keys, suite) {
             (
-                rustls::ConnectionTrafficSecrets::Aes256Gcm { key, iv },
+                rustls::ConnectionTrafficSecrets::Aes128Gcm { key, iv }
+                | rustls::ConnectionTrafficSecrets::Aes256Gcm { key, iv }
+                | rustls::ConnectionTrafficSecrets::Chacha20Poly1305 { key, iv },
                 SupportedCipherSuite::Tls13(tls13),
             ) => tls13.aead_alg.encrypter(key, iv),
 
             (
-                rustls::ConnectionTrafficSecrets::Aes256Gcm { key, iv },
+                rustls::ConnectionTrafficSecrets::Aes128Gcm { key, iv }
+                | rustls::ConnectionTrafficSecrets::Aes256Gcm { key, iv }
+                | rustls::ConnectionTrafficSecrets::Chacha20Poly1305 { key, iv },
                 SupportedCipherSuite::Tls12(tls12),
             ) => tls12
                 .aead_alg
@@ -1448,12 +1457,16 @@ impl RawTls {
 
         let decrypter = match (rx_keys, suite) {
             (
-                rustls::ConnectionTrafficSecrets::Aes256Gcm { key, iv },
+                rustls::ConnectionTrafficSecrets::Aes128Gcm { key, iv }
+                | rustls::ConnectionTrafficSecrets::Aes256Gcm { key, iv }
+                | rustls::ConnectionTrafficSecrets::Chacha20Poly1305 { key, iv },
                 SupportedCipherSuite::Tls13(tls13),
             ) => tls13.aead_alg.decrypter(key, iv),
 
             (
-                rustls::ConnectionTrafficSecrets::Aes256Gcm { key, iv },
+                rustls::ConnectionTrafficSecrets::Aes128Gcm { key, iv }
+                | rustls::ConnectionTrafficSecrets::Aes256Gcm { key, iv }
+                | rustls::ConnectionTrafficSecrets::Chacha20Poly1305 { key, iv },
                 SupportedCipherSuite::Tls12(tls12),
             ) => tls12
                 .aead_alg
@@ -1475,14 +1488,20 @@ impl RawTls {
         msg: &PlainMessage,
         peer: &mut impl DerefMut<Target = ConnectionCommon<impl SideData>>,
     ) {
+        let data = self.encrypt(msg);
+        peer.read_tls(&mut io::Cursor::new(data))
+            .unwrap();
+    }
+
+    /// Encrypt `msg` into a complete TLS record, including its header
+    pub fn encrypt(&mut self, msg: &PlainMessage) -> Vec<u8> {
         let data = self
             .encrypter
             .encrypt(msg.borrow_outbound(), self.enc_seq)
             .unwrap()
             .encode();
         self.enc_seq += 1;
-        peer.read_tls(&mut io::Cursor::new(data))
-            .unwrap();
+        data
     }
 
     pub fn receive_and_decrypt(
@@ -1840,6 +1859,13 @@ pub mod encoding {
             }
         }
 
+        pub fn new_quic_transport_params(body: &[u8]) -> Self {
+            Self {
+                typ: ExtensionType::TransportParameters,
+                body: len_u16(body.to_vec()),
+            }
+        }
+
         const SOME_POINT_ON_P256: &[u8] = &[
             4, 41, 39, 177, 5, 18, 186, 227, 237, 220, 254, 70, 120, 40, 18, 139, 173, 41, 3, 38,
             153, 25, 247, 8, 96, 105, 200, 196, 223, 108, 115, 40, 56, 199, 120, 121, 100, 234,
@@ -1877,5 +1903,56 @@ pub mod encoding {
             i.encode(&mut body);
         }
         body
+    }
+
+    /// Return the groups of the key shares in the `ClientHello` that starts `flight`
+    ///
+    /// `flight` must start with a record containing the whole `ClientHello`.
+    pub fn client_hello_key_share_groups(flight: &[u8]) -> Vec<NamedGroup> {
+        assert_eq!(flight[0], u8::from(ContentType::Handshake));
+        assert_eq!(flight[5], u8::from(HandshakeType::ClientHello));
+
+        // record header, handshake header, legacy_version, random
+        let mut input = &flight[5 + 4 + 2 + 32..];
+        let session_id_len = usize::from(take(&mut input, 1)[0]);
+        take(&mut input, session_id_len);
+        let cipher_suites_len = take_u16(&mut input);
+        take(&mut input, cipher_suites_len);
+        let compression_methods_len = usize::from(take(&mut input, 1)[0]);
+        take(&mut input, compression_methods_len);
+
+        let extensions_len = take_u16(&mut input);
+        let mut extensions = take(&mut input, extensions_len);
+        while !extensions.is_empty() {
+            let typ = take_u16(&mut extensions);
+            let len = take_u16(&mut extensions);
+            let mut body = take(&mut extensions, len);
+            if typ != usize::from(u16::from(ExtensionType::KeyShare)) {
+                continue;
+            }
+
+            let list_len = take_u16(&mut body);
+            let mut list = take(&mut body, list_len);
+            let mut groups = Vec::new();
+            while !list.is_empty() {
+                groups.push(NamedGroup::from(take_u16(&mut list) as u16));
+                let key_len = take_u16(&mut list);
+                take(&mut list, key_len);
+            }
+            return groups;
+        }
+
+        panic!("no key_share extension in ClientHello");
+    }
+
+    fn take<'a>(input: &mut &'a [u8], len: usize) -> &'a [u8] {
+        let (head, tail) = input.split_at(len);
+        *input = tail;
+        head
+    }
+
+    fn take_u16(input: &mut &[u8]) -> usize {
+        let bytes = take(input, 2);
+        usize::from(u16::from_be_bytes([bytes[0], bytes[1]]))
     }
 }

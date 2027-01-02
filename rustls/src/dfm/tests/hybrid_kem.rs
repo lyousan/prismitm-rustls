@@ -325,8 +325,15 @@ fn tls13_only_x25519_mlkem768_offers_single_key_share_and_completes() {
 #[test]
 fn tls13_hybrid_client_interops_with_classical_ring_server_without_hrr() {
     let client_cfg = make_client_config(default_provider(), &[&version::TLS13]);
-    let server_cfg =
-        make_server_config(crate::crypto::ring::default_provider(), &[&version::TLS13]);
+    // Upstream 0.23.49 server ranks secp384r1 (rank 1) above X25519 (rank 2);
+    // restrict the classical ring server to rank-2 curves so it accepts the
+    // hybrid client's X25519 component share in 1-RTT without HRR.
+    #[allow(deprecated)]
+    let classical_server_provider = CryptoProvider {
+        kx_groups: vec![kx_group::X25519, kx_group::SECP256R1],
+        ..crate::crypto::ring::default_provider()
+    };
+    let server_cfg = make_server_config(classical_server_provider, &[&version::TLS13]);
 
     let mut client =
         ClientConnection::new(client_cfg, ServerName::try_from("localhost").unwrap()).unwrap();
@@ -348,6 +355,19 @@ fn tls13_hybrid_client_interops_with_classical_ring_server_without_hrr() {
 
 #[test]
 fn tls13_hrr_upgrades_from_classical_share_to_x25519_mlkem768() {
+    #[derive(Debug)]
+    struct FirstGroupOnly;
+
+    impl crate::client::KeyShareSelector for FirstGroupOnly {
+        fn select_key_shares(
+            &self,
+            _hint: Option<usize>,
+            _supported: &[&'static dyn crate::crypto::SupportedKxGroup],
+        ) -> crate::client::KeyShareSelection {
+            crate::client::KeyShareSelection::new().with(0)
+        }
+    }
+
     let client_provider = CryptoProvider {
         kx_groups: vec![kx_group::SECP256R1, kx_group::X25519MLKEM768],
         ..default_provider()
@@ -357,8 +377,10 @@ fn tls13_hrr_upgrades_from_classical_share_to_x25519_mlkem768() {
         ..default_provider()
     };
 
+    let mut client_cfg = (*make_client_config(client_provider, &[&version::TLS13])).clone();
+    client_cfg.kx_selector = &FirstGroupOnly;
     let mut client = ClientConnection::new(
-        make_client_config(client_provider, &[&version::TLS13]),
+        Arc::new(client_cfg),
         ServerName::try_from("localhost").unwrap(),
     )
     .unwrap();
@@ -444,6 +466,7 @@ fn tls13_hrr_upgrades_from_classical_share_to_x25519_mlkem768() {
 
 #[test]
 fn tls13_hrr_from_hybrid_client_to_secp256r1_server_succeeds() {
+    #[allow(deprecated)]
     let server_provider = CryptoProvider {
         kx_groups: vec![kx_group::SECP256R1],
         ..crate::crypto::ring::default_provider()
@@ -783,6 +806,7 @@ fn unsupported_algorithms_and_disjoint_groups_fail_closed() {
         kx_groups: vec![kx_group::X25519MLKEM768],
         ..default_provider()
     };
+    #[allow(deprecated)]
     let server_only_p256 = CryptoProvider {
         kx_groups: vec![kx_group::SECP256R1],
         ..crate::crypto::ring::default_provider()

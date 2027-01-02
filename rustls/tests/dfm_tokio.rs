@@ -39,6 +39,7 @@ fn active_provider() -> CryptoProvider {
     }
     #[cfg(not(feature = "dfm"))]
     {
+        #[allow(deprecated)]
         rustls::crypto::ring::default_provider()
     }
 }
@@ -202,11 +203,13 @@ impl AsyncWrite for EofIo {
 #[tokio::test]
 async fn async_handshake_and_bidirectional_data_over_duplex() {
     timeout(TEST_TIMEOUT, async {
+        #[allow(deprecated)]
         let client_cfg = make_client_config(
             rustls::crypto::ring::default_provider(),
             KeyType::EcdsaP256,
             &[&version::TLS13],
         );
+        #[allow(deprecated)]
         let server_cfg = make_server_config(
             rustls::crypto::ring::default_provider(),
             KeyType::EcdsaP256,
@@ -364,6 +367,19 @@ async fn async_dfm_x25519_mlkem768_handshake_and_data_over_localhost_tcp() {
 #[cfg(feature = "dfm")]
 #[tokio::test]
 async fn async_dfm_hrr_x25519_mlkem768_over_duplex() {
+    #[derive(Debug)]
+    struct FirstGroupOnly;
+
+    impl rustls::client::KeyShareSelector for FirstGroupOnly {
+        fn select_key_shares(
+            &self,
+            _hint: Option<usize>,
+            _supported: &[&'static dyn rustls::crypto::SupportedKxGroup],
+        ) -> rustls::client::KeyShareSelection {
+            rustls::client::KeyShareSelection::new().with(0)
+        }
+    }
+
     timeout(TEST_TIMEOUT, async {
         let client_provider = CryptoProvider {
             kx_groups: vec![
@@ -377,11 +393,14 @@ async fn async_dfm_hrr_x25519_mlkem768_over_duplex() {
             ..rustls::dfm::default_provider()
         };
 
-        let connector = TlsConnector::from(make_client_config(
+        let mut client_cfg = (*make_client_config(
             client_provider,
             KeyType::EcdsaP256,
             &[&version::TLS13],
-        ));
+        ))
+        .clone();
+        client_cfg.kx_selector = &FirstGroupOnly;
+        let connector = TlsConnector::from(Arc::new(client_cfg));
         let acceptor = TlsAcceptor::from(make_server_config(
             server_provider,
             KeyType::EcdsaP256,

@@ -64,8 +64,12 @@ pub static ALL_KX_GROUPS: &[&dyn SupportedKxGroup] = &[
 /// Preserves all `ring` cipher suites, WebPKI signature verification
 /// algorithms, `SecureRandom`, and `KeyProvider` unchanged.
 pub fn default_provider() -> CryptoProvider {
+    // ring::default_provider() is deprecated in upstream 0.23.48 for lacking PQ;
+    // DFM intentionally layers libcrux-ml-kem PQ groups on top of pure-Rust ring.
+    #[allow(deprecated)]
+    let base = crate::crypto::ring::default_provider();
     CryptoProvider {
         kx_groups: DEFAULT_KX_GROUPS.to_vec(),
-        ..crate::crypto::ring::default_provider()
+        ..base
     }
 }

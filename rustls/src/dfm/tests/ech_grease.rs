@@ -410,6 +410,7 @@ fn l2_ech_grease_wire_alignment_hrr_reuse_and_invalid_params() {
             .push(DfmExtensionTemplate::EchGrease(spec));
         let cfg = make_dfm_client_config(default_provider(), &[&version::TLS13], p, Vec::new());
 
+        #[allow(deprecated)]
         let p256_srv = CryptoProvider {
             kx_groups: vec![kx_group::SECP256R1],
             ..crate::crypto::ring::default_provider()
