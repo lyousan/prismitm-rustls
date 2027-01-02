@@ -10,3 +10,12 @@ admin/rustfmt
 **/._.DS_Store
 /.idea
 /default.profraw
+
+# Keep the shared Hook and skills-lock.json; installations are local.
+**/.agents
+!/.agents/
+/.agents/*
+!/.agents/hooks.json
+/.codegraph/
+/.jsk/
+**/.codex
