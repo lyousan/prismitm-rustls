@@ -19,7 +19,7 @@
 
 ```sh
 # 1) DFM + Tokio 与 Ring + Tokio 测试
-cargo test --locked -p rustls --no-default-features --features dfm,std,tls12,logging,tokio
+cargo test --locked -p rustls --no-default-features --features dfm,std,tls12,logging,tokio,brotli,zlib
 cargo test --locked -p rustls --no-default-features --features ring,std,tls12,logging,tokio
 
 # 2) 文档与 README 零漂移校验
@@ -27,10 +27,10 @@ RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features -p rustls
 sh admin/pull-readme && git diff --exit-code README.md
 
 # 3) Clippy 静态检查
-sh admin/clippy
+bash admin/clippy
 ```
 
-若工作树包含 `scripts/fork-preflight.sh`，可用 `bash scripts/fork-preflight.sh`（或 `--quick`）跑完整本地预检。
+若工作树包含 `scripts/fork-preflight.sh`，可用 `bash scripts/fork-preflight.sh` 跑完整离线预检，或用 `bash scripts/fork-preflight.sh --quick` 跳过全量测试做快速校验。
 
 ## 关键工程不变量
 

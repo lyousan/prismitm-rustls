@@ -22,6 +22,9 @@ done
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
+# Enforce strict offline mode across cargo metadata/build/doc/check/test.
+export CARGO_NET_OFFLINE=true
+
 echo "== 1) Workspace members (expect 12 including provider crates) =="
 MEMBERS="$(python3 admin/all-workspace-members)"
 MEMBER_COUNT="$(printf '%s\n' "$MEMBERS" | sed '/^$/d' | wc -l | tr -d ' ')"
@@ -42,14 +45,13 @@ if ! command -v cmake >/dev/null 2>&1; then
 fi
 if command -v cmake >/dev/null 2>&1; then
   NO_STD_FLAGS="$(python3 admin/all-features-except std,brotli,read_buf,tokio rustls)"
-  # shellcheck disable=SC2086
-  cargo build --locked --lib -p rustls $NO_STD_FLAGS
 else
-  echo "[WARN] cmake not found; falling back to CMake-free no_std check (excluding aws_lc_rs,fips,std,brotli,read_buf,tokio)"
-  NO_STD_FLAGS="$(python3 admin/all-features-except std,brotli,read_buf,tokio,aws_lc_rs,fips rustls)"
-  # shellcheck disable=SC2086
-  cargo build --locked --lib -p rustls $NO_STD_FLAGS
+  echo "[WARN] cmake not found; falling back to CMake-free no_std check (excluding aws_lc_rs,aws-lc-rs,fips,prefer-post-quantum,std,brotli,read_buf,tokio; note: step 3 cargo doc --all-features still requires cmake)"
+  NO_STD_FLAGS="$(python3 admin/all-features-except std,brotli,read_buf,tokio,aws_lc_rs,aws-lc-rs,fips,prefer-post-quantum rustls)"
 fi
+test -n "$NO_STD_FLAGS"
+# shellcheck disable=SC2086
+cargo build --locked --lib -p rustls $NO_STD_FLAGS
 
 echo "== 3) rustdoc (-D warnings, --all-features) =="
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features -p rustls
