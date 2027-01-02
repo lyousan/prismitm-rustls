@@ -17,7 +17,7 @@ use crate::common_state::{
 use crate::conn::ConnectionRandoms;
 use crate::conn::kernel::{Direction, KernelContext, KernelState};
 use crate::crypto::hash::Hash;
-use crate::crypto::{ActiveKeyExchange, SharedSecret};
+use crate::crypto::{ActiveKeyExchange, SharedSecret, SupportedKxGroup};
 use crate::enums::{
     AlertDescription, ContentType, HandshakeType, ProtocolVersion, SignatureScheme,
 };
@@ -28,7 +28,7 @@ use crate::msgs::base::{Payload, PayloadU8};
 use crate::msgs::ccs::ChangeCipherSpecPayload;
 // PRISMITM-DFM: `ExpectCompressedCertificate` now uses `read_bytes`/`read_bytes_with_limit` instead of `Reader::init`.
 use crate::msgs::codec::Codec;
-use crate::msgs::enums::{ExtensionType, KeyUpdateRequest};
+use crate::msgs::enums::{ExtensionType, KeyUpdateRequest, NamedGroup};
 // PRISMITM-DFM: Import bounded 100 KiB decompressed certificate-chain ceiling for DFM RFC 8879.
 #[cfg(feature = "dfm")]
 use crate::msgs::handshake::DFM_COMPRESSED_CERTIFICATE_MAX_SIZE_LIMIT;
@@ -71,7 +71,7 @@ static DISALLOWED_TLS13_EXTS: &[ExtensionType] = &[
 
 // PRISMITM-DFM: Type-safe representation of offered TLS 1.3 key share(s) without expect/unwrap (R11).
 pub(super) enum OfferedKeyShares {
-    Single(Box<dyn ActiveKeyExchange>),
+    Upstream(Option<KeyShares>),
     #[cfg(feature = "dfm")]
     Dfm(Vec<Box<dyn ActiveKeyExchange>>),
 }
@@ -85,7 +85,7 @@ pub(super) fn handle_server_hello(
     suite: &'static Tls13CipherSuite,
     mut transcript: HandshakeHash,
     early_data_key_schedule: Option<KeyScheduleEarly>,
-    // PRISMITM-DFM: Accepts single non-DFM key share or DFM multi-share list (R11).
+    // PRISMITM-DFM: Accepts upstream KeyShares or DFM multi-share list (R11).
     our_key_shares: OfferedKeyShares,
     server_hello_msg: &Message<'_>,
     ech_state: Option<EchState>,
@@ -122,7 +122,7 @@ pub(super) fn handle_server_hello(
         resuming,
         mut sent_tls13_fake_ccs,
         mut hello,
-        server_name,
+        mut server_name,
         ..
     } = input;
 
@@ -135,7 +135,7 @@ pub(super) fn handle_server_hello(
     };
 
     // PRISMITM-DFM: Bind ServerHello key_share strictly to an active share actually sent in CH1/CH2 (R11, R15).
-    let our_key_share = match our_key_shares {
+    let (group, our_key_share) = match our_key_shares {
         #[cfg(feature = "dfm")]
         OfferedKeyShares::Dfm(dfm_key_shares) => {
             if crate::dfm::is_advertise_only_named_group(their_key_share.group) {
@@ -161,18 +161,21 @@ pub(super) fn handle_server_hello(
                     PeerMisbehaved::WrongGroupForKeyShare,
                 ));
             };
-            cx.common.kx_state = KxState::Start(actual_skxg);
-            KeyExchangeChoice::Whole(matched)
+            (actual_skxg, KeyExchangeChoice::Whole(matched))
         }
-        OfferedKeyShares::Single(our_key_share) => {
-            KeyExchangeChoice::new(&config, cx, our_key_share, their_key_share).map_err(|_| {
-                cx.common.send_fatal_alert(
+        OfferedKeyShares::Upstream(our_key_shares) => {
+            let Some(choice) =
+                our_key_shares.and_then(|shares| shares.take(their_key_share.group))
+            else {
+                return Err(cx.common.send_fatal_alert(
                     AlertDescription::IllegalParameter,
                     PeerMisbehaved::WrongGroupForKeyShare,
-                )
-            })?
+                ));
+            };
+            choice
         }
     };
+    cx.common.kx_state = KxState::Start(group);
 
     let key_schedule_pre_handshake = match (server_hello.preshared_key, early_data_key_schedule) {
         (Some(selected_psk), Some(early_key_schedule)) => {
@@ -254,6 +257,8 @@ pub(super) fn handle_server_hello(
             server_hello,
             server_hello_encoded,
             suite.common.hash_provider,
+            &mut server_name,
+            cx.common,
         )? {
             // The server accepted our ECH offer, so complete the inner transcript with the
             // server hello message, and switch the relevant state to the copies for the
@@ -270,19 +275,6 @@ pub(super) fn handle_server_hello(
             // The server rejected our ECH offer.
             None => EchStatus::Rejected,
         };
-    }
-
-    // Remember what KX group the server liked for next time.
-    // PRISMITM-DFM: Keep DFM connections stateless across handshakes.
-    #[cfg(feature = "dfm")]
-    let skip_kx_hint = config.dfm_profile.is_some();
-    #[cfg(not(feature = "dfm"))]
-    let skip_kx_hint = false;
-    if !skip_kx_hint {
-        config
-            .resumption
-            .store
-            .set_kx_hint(server_name.clone(), their_key_share.group);
     }
 
     // If we change keying when a subsequent handshake message is being joined,
@@ -309,8 +301,139 @@ pub(super) fn handle_server_hello(
         suite,
         transcript,
         key_schedule,
+        kx_group: their_key_share.group,
         hello,
     }))
+}
+
+/// The key exchanges started for the key shares of a `ClientHello`.
+pub(super) struct KeyShares(Vec<KeyShare>);
+
+impl KeyShares {
+    /// Starts the key exchanges chosen by [`ClientConfig::kx_selector`].
+    pub(super) fn initial(
+        server_name: &ServerName<'_>,
+        config: &ClientConfig,
+    ) -> Result<Self, Error> {
+        let supported = &config.provider.kx_groups;
+        let hint = config
+            .resumption
+            .store
+            .kx_hint(server_name)
+            .and_then(|name| {
+                supported
+                    .iter()
+                    .position(|group| group.name() == name)
+            });
+
+        let selection = config
+            .kx_selector
+            .select_key_shares(hint, supported);
+        let mut shares = Self(Vec::with_capacity(selection.len()));
+        for index in selection.iter() {
+            let Some(&group) = supported.get(index) else {
+                break;
+            };
+
+            if shares.offers(group.name()) {
+                continue;
+            }
+
+            let kx = group.start()?;
+
+            let component = match kx
+                .hybrid_component()
+                .and_then(|(name, _)| config.find_kx_group(name, ProtocolVersion::TLSv1_3))
+            {
+                Some(component)
+                    if !shares.offers(component.name())
+                        && supported
+                            .iter()
+                            .position(|group| group.name() == component.name())
+                            .is_some_and(|index| selection.contains(index)) =>
+                {
+                    Some(component)
+                }
+                _ => None,
+            };
+
+            shares.0.push(KeyShare {
+                group,
+                kx,
+                component,
+            });
+        }
+
+        Ok(shares)
+    }
+
+    /// Starts a key exchange for `group` alone.
+    pub(super) fn single(group: &'static dyn SupportedKxGroup) -> Result<Self, Error> {
+        Ok(Self(vec![KeyShare {
+            group,
+            kx: group.start()?,
+            component: None,
+        }]))
+    }
+
+    /// Returns the key share entries, in the order of `supported`.
+    ///
+    /// RFC 8446 section 4.2.8 requires this to match the order of `supported_groups`.
+    pub(super) fn entries(
+        &self,
+        supported: &[&'static dyn SupportedKxGroup],
+    ) -> Vec<KeyShareEntry> {
+        let mut entries = Vec::with_capacity(self.0.len());
+        for share in &self.0 {
+            entries.push(KeyShareEntry::new(share.kx.group(), share.kx.pub_key()));
+            if let (Some(_), Some((group, pub_key))) =
+                (share.component, share.kx.hybrid_component())
+            {
+                entries.push(KeyShareEntry::new(group, pub_key));
+            }
+        }
+
+        entries.sort_by_key(|entry| {
+            supported
+                .iter()
+                .position(|group| group.name() == entry.group)
+        });
+        entries
+    }
+
+    /// Returns whether a key share for `name` is offered.
+    pub(super) fn offers(&self, name: NamedGroup) -> bool {
+        self.0.iter().any(|share| {
+            share.kx.group() == name
+                || share
+                    .component
+                    .is_some_and(|component| component.name() == name)
+        })
+    }
+
+    /// Takes the key exchange for the server's chosen group `name`.
+    fn take(self, name: NamedGroup) -> Option<(&'static dyn SupportedKxGroup, KeyExchangeChoice)> {
+        for share in self.0 {
+            if share.kx.group() == name {
+                return Some((share.group, KeyExchangeChoice::Whole(share.kx)));
+            }
+
+            if let Some(component) = share.component {
+                if component.name() == name {
+                    return Some((component, KeyExchangeChoice::Component(share.kx)));
+                }
+            }
+        }
+
+        None
+    }
+}
+
+struct KeyShare {
+    group: &'static dyn SupportedKxGroup,
+    kx: Box<dyn ActiveKeyExchange>,
+    /// The hybrid component group of `kx`, if its key share is also offered.
+    component: Option<&'static dyn SupportedKxGroup>,
 }
 
 enum KeyExchangeChoice {
@@ -319,36 +442,6 @@ enum KeyExchangeChoice {
 }
 
 impl KeyExchangeChoice {
-    /// Decide between `our_key_share` or `our_key_share.hybrid_component()`
-    /// based on the selection of the server expressed in `their_key_share`.
-    fn new(
-        config: &Arc<ClientConfig>,
-        cx: &mut ClientContext<'_>,
-        our_key_share: Box<dyn ActiveKeyExchange>,
-        their_key_share: &KeyShareEntry,
-    ) -> Result<Self, ()> {
-        if our_key_share.group() == their_key_share.group {
-            return Ok(Self::Whole(our_key_share));
-        }
-
-        let (component_group, _) = our_key_share
-            .hybrid_component()
-            .ok_or(())?;
-
-        if component_group != their_key_share.group {
-            return Err(());
-        }
-
-        // correct the record for the benefit of accuracy of
-        // `negotiated_key_exchange_group()`
-        let actual_skxg = config
-            .find_kx_group(component_group, ProtocolVersion::TLSv1_3)
-            .ok_or(())?;
-        cx.common.kx_state = KxState::Start(actual_skxg);
-
-        Ok(Self::Component(our_key_share))
-    }
-
     fn complete(self, peer_pub_key: &[u8]) -> Result<SharedSecret, Error> {
         match self {
             Self::Whole(akx) => akx.complete(peer_pub_key),
@@ -388,30 +481,6 @@ fn validate_server_hello(
     }
 
     Ok(())
-}
-
-pub(super) fn initial_key_share(
-    config: &ClientConfig,
-    server_name: &ServerName<'_>,
-    kx_state: &mut KxState,
-) -> Result<Box<dyn ActiveKeyExchange>, Error> {
-    let group = config
-        .resumption
-        .store
-        .kx_hint(server_name)
-        .and_then(|group_name| config.find_kx_group(group_name, ProtocolVersion::TLSv1_3))
-        .unwrap_or_else(|| {
-            config
-                .provider
-                .kx_groups
-                .iter()
-                .copied()
-                .next()
-                .expect("No kx groups configured")
-        });
-
-    *kx_state = KxState::Start(group);
-    group.start()
 }
 
 /// This implements the horrifying TLS1.3 hack where PSK binders have a
@@ -595,6 +664,7 @@ struct ExpectEncryptedExtensions {
     suite: &'static Tls13CipherSuite,
     transcript: HandshakeHash,
     key_schedule: KeyScheduleHandshake,
+    kx_group: NamedGroup,
     hello: ClientHelloDetails,
 }
 
@@ -613,7 +683,7 @@ impl State<ClientConnectionData> for ExpectEncryptedExtensions {
             HandshakePayload::EncryptedExtensions
         )?;
         // PRISMITM-DFM: Log only redacted EncryptedExtensions metadata when DfmProfile is active (R1).
-        #[cfg(feature = "dfm")]
+        #[cfg(all(feature = "dfm", feature = "logging"))]
         if self.config.dfm_profile.is_some() {
             debug!(
                 "TLS1.3 DFM encrypted extensions (has_server_name={}, has_alpn={}, has_ech_ack={}, unknown_count={})",
@@ -626,7 +696,7 @@ impl State<ClientConnectionData> for ExpectEncryptedExtensions {
         } else {
             debug!("TLS1.3 encrypted extensions: {exts:?}");
         }
-        #[cfg(not(feature = "dfm"))]
+        #[cfg(not(all(feature = "dfm", feature = "logging")))]
         debug!("TLS1.3 encrypted extensions: {exts:?}");
         self.transcript.add_message(&m);
 
@@ -772,6 +842,7 @@ impl State<ClientConnectionData> for ExpectEncryptedExtensions {
                     suite: self.suite,
                     transcript: self.transcript,
                     key_schedule: self.key_schedule,
+                    kx_group: self.kx_group,
                     client_auth: None,
                     cert_verified,
                     sig_verified,
@@ -794,6 +865,7 @@ impl State<ClientConnectionData> for ExpectEncryptedExtensions {
                         suite: self.suite,
                         transcript: self.transcript,
                         key_schedule: self.key_schedule,
+                        kx_group: self.kx_group,
                         ech_retry_configs,
                     })
                 } else {
@@ -804,6 +876,7 @@ impl State<ClientConnectionData> for ExpectEncryptedExtensions {
                         suite: self.suite,
                         transcript: self.transcript,
                         key_schedule: self.key_schedule,
+                        kx_group: self.kx_group,
                         ech_retry_configs,
                     })
                 })
@@ -823,6 +896,7 @@ struct ExpectCertificateOrCompressedCertificateOrCertReq {
     suite: &'static Tls13CipherSuite,
     transcript: HandshakeHash,
     key_schedule: KeyScheduleHandshake,
+    kx_group: NamedGroup,
     ech_retry_configs: Option<Vec<EchConfigPayload>>,
 }
 
@@ -846,6 +920,7 @@ impl State<ClientConnectionData> for ExpectCertificateOrCompressedCertificateOrC
                 suite: self.suite,
                 transcript: self.transcript,
                 key_schedule: self.key_schedule,
+                kx_group: self.kx_group,
                 client_auth: None,
                 message_already_in_transcript: false,
                 ech_retry_configs: self.ech_retry_configs,
@@ -861,6 +936,7 @@ impl State<ClientConnectionData> for ExpectCertificateOrCompressedCertificateOrC
                 suite: self.suite,
                 transcript: self.transcript,
                 key_schedule: self.key_schedule,
+                kx_group: self.kx_group,
                 client_auth: None,
                 ech_retry_configs: self.ech_retry_configs,
             })
@@ -875,6 +951,7 @@ impl State<ClientConnectionData> for ExpectCertificateOrCompressedCertificateOrC
                 suite: self.suite,
                 transcript: self.transcript,
                 key_schedule: self.key_schedule,
+                kx_group: self.kx_group,
                 offered_cert_compression: true,
                 ech_retry_configs: self.ech_retry_configs,
             })
@@ -903,6 +980,7 @@ struct ExpectCertificateOrCompressedCertificate {
     suite: &'static Tls13CipherSuite,
     transcript: HandshakeHash,
     key_schedule: KeyScheduleHandshake,
+    kx_group: NamedGroup,
     client_auth: Option<ClientAuthDetails>,
     ech_retry_configs: Option<Vec<EchConfigPayload>>,
 }
@@ -927,6 +1005,7 @@ impl State<ClientConnectionData> for ExpectCertificateOrCompressedCertificate {
                 suite: self.suite,
                 transcript: self.transcript,
                 key_schedule: self.key_schedule,
+                kx_group: self.kx_group,
                 client_auth: self.client_auth,
                 message_already_in_transcript: false,
                 ech_retry_configs: self.ech_retry_configs,
@@ -942,6 +1021,7 @@ impl State<ClientConnectionData> for ExpectCertificateOrCompressedCertificate {
                 suite: self.suite,
                 transcript: self.transcript,
                 key_schedule: self.key_schedule,
+                kx_group: self.kx_group,
                 client_auth: self.client_auth,
                 ech_retry_configs: self.ech_retry_configs,
             })
@@ -969,6 +1049,7 @@ struct ExpectCertificateOrCertReq {
     suite: &'static Tls13CipherSuite,
     transcript: HandshakeHash,
     key_schedule: KeyScheduleHandshake,
+    kx_group: NamedGroup,
     ech_retry_configs: Option<Vec<EchConfigPayload>>,
 }
 
@@ -992,6 +1073,7 @@ impl State<ClientConnectionData> for ExpectCertificateOrCertReq {
                 suite: self.suite,
                 transcript: self.transcript,
                 key_schedule: self.key_schedule,
+                kx_group: self.kx_group,
                 client_auth: None,
                 message_already_in_transcript: false,
                 ech_retry_configs: self.ech_retry_configs,
@@ -1007,6 +1089,7 @@ impl State<ClientConnectionData> for ExpectCertificateOrCertReq {
                 suite: self.suite,
                 transcript: self.transcript,
                 key_schedule: self.key_schedule,
+                kx_group: self.kx_group,
                 offered_cert_compression: false,
                 ech_retry_configs: self.ech_retry_configs,
             })
@@ -1037,6 +1120,7 @@ struct ExpectCertificateRequest {
     suite: &'static Tls13CipherSuite,
     transcript: HandshakeHash,
     key_schedule: KeyScheduleHandshake,
+    kx_group: NamedGroup,
     offered_cert_compression: bool,
     ech_retry_configs: Option<Vec<EchConfigPayload>>,
 }
@@ -1057,7 +1141,7 @@ impl State<ClientConnectionData> for ExpectCertificateRequest {
         )?;
         self.transcript.add_message(&m);
         // PRISMITM-DFM: Log only redacted CertificateRequest metadata when DfmProfile is active (R1).
-        #[cfg(feature = "dfm")]
+        #[cfg(all(feature = "dfm", feature = "logging"))]
         if self.config.dfm_profile.is_some() {
             debug!(
                 "Got DFM CertificateRequest (context_len={}, sigschemes={}, authorities={})",
@@ -1076,7 +1160,7 @@ impl State<ClientConnectionData> for ExpectCertificateRequest {
         } else {
             debug!("Got CertificateRequest {certreq:?}");
         }
-        #[cfg(not(feature = "dfm"))]
+        #[cfg(not(all(feature = "dfm", feature = "logging")))]
         debug!("Got CertificateRequest {certreq:?}");
 
         // Fortunately the problems here in TLS1.2 and prior are corrected in
@@ -1151,6 +1235,7 @@ impl State<ClientConnectionData> for ExpectCertificateRequest {
                 suite: self.suite,
                 transcript: self.transcript,
                 key_schedule: self.key_schedule,
+                kx_group: self.kx_group,
                 client_auth: Some(client_auth),
                 ech_retry_configs: self.ech_retry_configs,
             })
@@ -1162,6 +1247,7 @@ impl State<ClientConnectionData> for ExpectCertificateRequest {
                 suite: self.suite,
                 transcript: self.transcript,
                 key_schedule: self.key_schedule,
+                kx_group: self.kx_group,
                 client_auth: Some(client_auth),
                 message_already_in_transcript: false,
                 ech_retry_configs: self.ech_retry_configs,
@@ -1181,6 +1267,7 @@ struct ExpectCompressedCertificate {
     suite: &'static Tls13CipherSuite,
     transcript: HandshakeHash,
     key_schedule: KeyScheduleHandshake,
+    kx_group: NamedGroup,
     client_auth: Option<ClientAuthDetails>,
     ech_retry_configs: Option<Vec<EchConfigPayload>>,
 }
@@ -1323,6 +1410,7 @@ impl State<ClientConnectionData> for ExpectCompressedCertificate {
             suite: self.suite,
             transcript: self.transcript,
             key_schedule: self.key_schedule,
+            kx_group: self.kx_group,
             client_auth: self.client_auth,
             message_already_in_transcript: true,
             ech_retry_configs: self.ech_retry_configs,
@@ -1342,6 +1430,7 @@ struct ExpectCertificate {
     suite: &'static Tls13CipherSuite,
     transcript: HandshakeHash,
     key_schedule: KeyScheduleHandshake,
+    kx_group: NamedGroup,
     client_auth: Option<ClientAuthDetails>,
     message_already_in_transcript: bool,
     ech_retry_configs: Option<Vec<EchConfigPayload>>,
@@ -1409,6 +1498,7 @@ impl State<ClientConnectionData> for ExpectCertificate {
             suite: self.suite,
             transcript: self.transcript,
             key_schedule: self.key_schedule,
+            kx_group: self.kx_group,
             server_cert,
             client_auth: self.client_auth,
             ech_retry_configs: self.ech_retry_configs,
@@ -1428,6 +1518,7 @@ struct ExpectCertificateVerify<'a> {
     suite: &'static Tls13CipherSuite,
     transcript: HandshakeHash,
     key_schedule: KeyScheduleHandshake,
+    kx_group: NamedGroup,
     server_cert: ServerCertDetails<'a>,
     client_auth: Option<ClientAuthDetails>,
     ech_retry_configs: Option<Vec<EchConfigPayload>>,
@@ -1449,7 +1540,7 @@ impl State<ClientConnectionData> for ExpectCertificateVerify<'_> {
         )?;
 
         // PRISMITM-DFM: Log only redacted server cert chain metadata when DfmProfile is active (R1).
-        #[cfg(feature = "dfm")]
+        #[cfg(all(feature = "dfm", feature = "logging"))]
         if self.config.dfm_profile.is_some() {
             trace!(
                 "Server cert chain (certs={})",
@@ -1458,7 +1549,7 @@ impl State<ClientConnectionData> for ExpectCertificateVerify<'_> {
         } else {
             trace!("Server cert is {:?}", self.server_cert.cert_chain);
         }
-        #[cfg(not(feature = "dfm"))]
+        #[cfg(not(all(feature = "dfm", feature = "logging")))]
         trace!("Server cert is {:?}", self.server_cert.cert_chain);
 
         // 1. Verify the certificate chain.
@@ -1531,6 +1622,7 @@ impl State<ClientConnectionData> for ExpectCertificateVerify<'_> {
             suite: self.suite,
             transcript: self.transcript,
             key_schedule: self.key_schedule,
+            kx_group: self.kx_group,
             client_auth: self.client_auth,
             cert_verified,
             sig_verified,
@@ -1546,6 +1638,7 @@ impl State<ClientConnectionData> for ExpectCertificateVerify<'_> {
             suite: self.suite,
             transcript: self.transcript,
             key_schedule: self.key_schedule,
+            kx_group: self.kx_group,
             server_cert: self.server_cert.into_owned(),
             client_auth: self.client_auth,
             ech_retry_configs: self.ech_retry_configs,
@@ -1638,6 +1731,7 @@ struct ExpectFinished {
     suite: &'static Tls13CipherSuite,
     transcript: HandshakeHash,
     key_schedule: KeyScheduleHandshake,
+    kx_group: NamedGroup,
     client_auth: Option<ClientAuthDetails>,
     cert_verified: verify::ServerCertVerified,
     sig_verified: verify::HandshakeSignatureValid,
@@ -1738,6 +1832,19 @@ impl State<ClientConnectionData> for ExpectFinished {
         emit_finished_tls13(&mut flight, &verify_data);
         flight.finish(cx.common);
 
+        // Remember what KX group the server liked for next time.
+        // PRISMITM-DFM: Keep DFM connections stateless across handshakes.
+        #[cfg(feature = "dfm")]
+        let skip_kx_hint = st.config.dfm_profile.is_some();
+        #[cfg(not(feature = "dfm"))]
+        let skip_kx_hint = false;
+        if !skip_kx_hint {
+            st.config
+                .resumption
+                .store
+                .set_kx_hint(st.server_name.clone(), st.kx_group);
+        }
+
         /* We're now sure this server supports TLS1.3.  But if we run out of TLS1.3 tickets
          * when connecting to it again, we definitely don't want to attempt a TLS1.2 resumption. */
         st.config
@@ -1749,15 +1856,18 @@ impl State<ClientConnectionData> for ExpectFinished {
         cx.common.check_aligned_handshake()?;
         let (key_schedule, resumption) =
             key_schedule_pre_finished.into_traffic(cx.common, st.transcript.current_hash());
-        cx.common
-            .start_traffic(&mut cx.sendable_plaintext);
 
         // Now that we've reached the end of the normal handshake we must enforce ECH acceptance by
         // sending an alert and returning an error (potentially with retry configs) if the server
-        // did not accept our ECH offer.
+        // did not accept our ECH offer. This must happen before the connection is made available
+        // for application data, since the server has only been authenticated for the ECH config's
+        // `public_name`.
         if cx.data.ech_status == EchStatus::Rejected {
             return Err(ech::fatal_alert_required(st.ech_retry_configs, cx.common));
         }
+
+        cx.common
+            .start_traffic(&mut cx.sendable_plaintext);
 
         let st = ExpectTraffic {
             config: st.config.clone(),
@@ -1803,6 +1913,19 @@ impl ExpectTraffic {
         cx: &mut KernelContext<'_>,
         nst: &NewSessionTicketPayloadTls13,
     ) -> Result<(), Error> {
+        // PRISMITM-DFM: Enforce DFM statelessness and reject misplaced RFC 8449 ext 28 even when
+        // TLS 1.3 NewSessionTicket is delivered through KernelConnection (#37).
+        #[cfg(feature = "dfm")]
+        if self.config.dfm_profile.is_some() {
+            if nst.extensions.has_record_size_limit {
+                return Err(crate::dfm::DfmError::MisplacedRecordSizeLimit(
+                    HandshakeType::NewSessionTicket,
+                )
+                .into());
+            }
+            return Ok(());
+        }
+
         let secret = self
             .resumption
             .derive_ticket_psk(&nst.nonce.0);
@@ -1828,8 +1951,9 @@ impl ExpectTraffic {
         );
 
         if cx.is_quic() {
+            // RFC 9001 section 4.6.1: the only valid `max_early_data_size` is 0xffffffff.
             if let Some(sz) = nst.extensions.max_early_data_size {
-                if sz != 0 && sz != 0xffff_ffff {
+                if sz != 0xffff_ffff {
                     return Err(PeerMisbehaved::InvalidMaxEarlyDataSize.into());
                 }
             }

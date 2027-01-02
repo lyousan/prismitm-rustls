@@ -17,9 +17,14 @@ use crate::client::client_conn::ClientConnectionData;
 use crate::client::common::ClientHelloDetails;
 use crate::client::ech::EchState;
 use crate::client::{ClientConfig, EchMode, EchStatus, tls13};
-use crate::common_state::{CommonState, HandshakeKind, KxState, State};
+use crate::common_state::{CommonState, HandshakeKind, State};
+// PRISMITM-DFM: DFM HRR path sets `KxState::Start` and carries `ActiveKeyExchange` shares directly.
+#[cfg(feature = "dfm")]
+use crate::common_state::KxState;
 use crate::conn::ConnectionRandoms;
-use crate::crypto::{ActiveKeyExchange, KeyExchangeAlgorithm};
+#[cfg(feature = "dfm")]
+use crate::crypto::ActiveKeyExchange;
+use crate::crypto::KeyExchangeAlgorithm;
 use crate::enums::{
     AlertDescription, CertificateType, CipherSuite, ContentType, HandshakeType, ProtocolVersion,
 };
@@ -31,7 +36,7 @@ use crate::msgs::enums::{Compression, ExtensionType};
 use crate::msgs::handshake::{
     CertificateStatusRequest, ClientExtensions, ClientExtensionsInput, ClientHelloPayload,
     ClientSessionTicket, ClientTicketRequest, EncryptedClientHello, HandshakeMessagePayload,
-    HandshakePayload, HelloRetryRequest, KeyShareEntry, ProtocolName, PskKeyExchangeModes, Random,
+    HandshakePayload, HelloRetryRequest, ProtocolName, PskKeyExchangeModes, Random,
     ServerNamePayload, SessionId, SupportedEcPointFormats, SupportedProtocolVersions,
     TransportParameters,
 };
@@ -56,7 +61,7 @@ struct ExpectServerHello {
     //
     // If this is `None` then we do not support early data.
     early_data_key_schedule: Option<KeyScheduleEarly>,
-    offered_key_share: Option<Box<dyn ActiveKeyExchange>>,
+    key_shares: Option<tls13::KeyShares>,
     // PRISMITM-DFM: All active TLS 1.3 key shares emitted in the current ClientHello.
     #[cfg(feature = "dfm")]
     dfm_key_shares: Vec<Box<dyn ActiveKeyExchange>>,
@@ -78,9 +83,11 @@ pub(super) struct ClientHelloInput {
     pub(super) session_id: SessionId,
     pub(super) server_name: ServerName<'static>,
     pub(super) prev_ech_ext: Option<EncryptedClientHello>,
-    // PRISMITM-DFM: Per-connection GREASE and ECH GREASE state reused across HRR CH1 -> CH2.
+    // PRISMITM-DFM: Per-connection GREASE/ECH state and validated profile plan reused across CH1 -> HRR CH2 (#16).
     #[cfg(feature = "dfm")]
     pub(super) dfm_state: Option<crate::dfm::DfmConnectionState>,
+    #[cfg(feature = "dfm")]
+    pub(super) dfm_plan: Option<crate::dfm::engine::ValidatedDfmPlan>,
 }
 
 impl ClientHelloInput {
@@ -90,10 +97,10 @@ impl ClientHelloInput {
         cx: &mut ClientContext<'_>,
         config: Arc<ClientConfig>,
     ) -> Result<Self, Error> {
-        // PRISMITM-DFM: Validate profile, disable resumption/0-RTT, and draw fresh per-connection state.
+        // PRISMITM-DFM: Validate profile once, disable resumption/0-RTT, and draw fresh per-connection state (#16).
         #[cfg(feature = "dfm")]
         if let Some(profile) = config.dfm_profile.as_deref() {
-            let _ = crate::dfm::engine::validate_profile(profile, &config, cx.common.protocol)?;
+            let dfm_plan = crate::dfm::engine::validate_profile(profile, &config, cx.common.protocol)?;
             let session_id = match profile.session_id_mode {
                 crate::dfm::DfmSessionIdMode::Empty => SessionId::empty(),
                 crate::dfm::DfmSessionIdMode::Random32 => {
@@ -118,6 +125,7 @@ impl ClientHelloInput {
                 server_name,
                 prev_ech_ext: None,
                 dfm_state: Some(dfm_state),
+                dfm_plan: Some(dfm_plan),
                 config,
             });
         }
@@ -173,9 +181,11 @@ impl ClientHelloInput {
             session_id,
             server_name,
             prev_ech_ext: None,
-            // PRISMITM-DFM: Non-DFM connections carry no DFM state.
+            // PRISMITM-DFM: Non-DFM connections carry no DFM state or plan.
             #[cfg(feature = "dfm")]
             dfm_state: None,
+            #[cfg(feature = "dfm")]
+            dfm_plan: None,
             config,
         })
     }
@@ -194,13 +204,11 @@ impl ClientHelloInput {
             transcript_buffer.set_client_auth_enabled();
         }
 
-        // PRISMITM-DFM: Generate all templated active TLS 1.3 key shares before emitting CH1.
+        // PRISMITM-DFM: Generate all templated active TLS 1.3 key shares using cached plan before emitting CH1 (#16).
         #[cfg(feature = "dfm")]
-        if let Some(profile) = self.config.dfm_profile.as_deref() {
-            let plan =
-                crate::dfm::engine::validate_profile(profile, &self.config, cx.common.protocol)?;
+        if let Some(plan) = self.dfm_plan.as_ref() {
             let dfm_key_shares = crate::dfm::engine::start_initial_key_shares(
-                &plan,
+                plan,
                 &self.config,
                 &mut cx.common.kx_state,
             )?;
@@ -218,12 +226,8 @@ impl ClientHelloInput {
             );
         }
 
-        let key_share = if self.config.needs_key_share() {
-            Some(tls13::initial_key_share(
-                &self.config,
-                &self.server_name,
-                &mut cx.common.kx_state,
-            )?)
+        let key_shares = if self.config.needs_key_share() {
+            Some(tls13::KeyShares::initial(&self.server_name, &self.config)?)
         } else {
             None
         };
@@ -238,7 +242,7 @@ impl ClientHelloInput {
         emit_client_hello_for_retry(
             transcript_buffer,
             None,
-            key_share,
+            key_shares,
             extra_exts,
             None,
             self,
@@ -263,7 +267,7 @@ impl ClientHelloInput {
 fn emit_client_hello_for_retry(
     mut transcript_buffer: HandshakeHashBuffer,
     retryreq: Option<&HelloRetryRequest>,
-    key_share: Option<Box<dyn ActiveKeyExchange>>,
+    key_shares: Option<tls13::KeyShares>,
     extra_exts: ClientExtensionsInput<'static>,
     suite: Option<SupportedCipherSuite>,
     mut input: ClientHelloInput,
@@ -275,15 +279,16 @@ fn emit_client_hello_for_retry(
 ) -> NextStateOrError<'static> {
     // PRISMITM-DFM: Finalize exact-order suites, extensions, GREASE, L2 slots, and RFC 7685 Padding.
     #[cfg(feature = "dfm")]
-    if let (Some(profile), Some(dfm_state)) = (
+    if let (Some(profile), Some(dfm_plan), Some(dfm_state)) = (
         input.config.dfm_profile.as_deref(),
+        input.dfm_plan.as_ref(),
         input.dfm_state.as_ref(),
     ) {
         let built = crate::dfm::engine::build_client_hello(
             profile,
+            dfm_plan,
             dfm_state,
             &input.config,
-            cx.common.protocol,
             &input.server_name,
             &input.session_id,
             &extra_exts,
@@ -305,6 +310,16 @@ fn emit_client_hello_for_retry(
         input.hello.sent_extensions = built.sent_extensions;
         input.hello.offered_cipher_suites = built.cipher_suites.clone();
         input.hello.offered_cert_compression = built.offered_cert_compression;
+        // PRISMITM-DFM: Enable inbound RSL tracking strictly when this CH actually offers ext 28 (#30).
+        if built
+            .snapshot
+            .offered_record_size_limit
+            .is_some()
+        {
+            cx.common
+                .record_layer
+                .enable_inbound_record_size_limit_tracking();
+        }
         cx.data.dfm_offered = Some(built.snapshot);
 
         let chp_payload = ClientHelloPayload {
@@ -346,7 +361,7 @@ fn emit_client_hello_for_retry(
             input,
             transcript_buffer,
             early_data_key_schedule: None,
-            offered_key_share: None,
+            key_shares: None,
             dfm_key_shares,
             suite,
             ech_state: None,
@@ -399,6 +414,17 @@ fn emit_client_hello_for_retry(
         ..Default::default()
     });
 
+    if !config
+        .crypto_provider()
+        .cipher_suites
+        .iter()
+        .any(|cs| cs.tls13().is_some())
+    {
+        if let Some(schemes) = &mut exts.signature_schemes {
+            schemes.retain(|scheme| scheme.algorithm().is_some());
+        }
+    }
+
     match extra_exts.transport_parameters.clone() {
         Some(TransportParameters::Quic(v)) => exts.transport_parameters = Some(v),
         Some(TransportParameters::QuicDraft(v)) => exts.transport_parameters_draft = Some(v),
@@ -439,32 +465,9 @@ fn emit_client_hello_for_retry(
         (None, false) => None,
     };
 
-    if let Some(key_share) = &key_share {
+    if let Some(key_shares) = &key_shares {
         debug_assert!(supported_versions.tls13);
-        let mut shares = vec![KeyShareEntry::new(key_share.group(), key_share.pub_key())];
-
-        if !retryreq
-            .map(|rr| rr.key_share.is_some())
-            .unwrap_or_default()
-        {
-            // Only for the initial client hello, or a HRR that does not specify a kx group,
-            // see if we can send a second KeyShare for "free".  We only do this if the same
-            // algorithm is also supported separately by our provider for this version
-            // (`find_kx_group` looks that up).
-            if let Some((component_group, component_share)) =
-                key_share
-                    .hybrid_component()
-                    .filter(|(group, _)| {
-                        config
-                            .find_kx_group(*group, ProtocolVersion::TLSv1_3)
-                            .is_some()
-                    })
-            {
-                shares.push(KeyShareEntry::new(component_group, component_share));
-            }
-        }
-
-        exts.key_shares = Some(shares);
+        exts.key_shares = Some(key_shares.entries(&config.provider.kx_groups));
     }
 
     if let Some(cookie) = retryreq.and_then(|hrr| hrr.cookie.as_ref()) {
@@ -680,7 +683,7 @@ fn emit_client_hello_for_retry(
         input,
         transcript_buffer,
         early_data_key_schedule,
-        offered_key_share: key_share,
+        key_shares,
         // PRISMITM-DFM: Carry DFM key_shares field on non-DFM ExpectServerHello construction.
         #[cfg(feature = "dfm")]
         dfm_key_shares,
@@ -847,7 +850,7 @@ impl State<ClientConnectionData> for ExpectServerHello {
         let server_hello =
             require_handshake_msg!(m, HandshakeType::ServerHello, HandshakePayload::ServerHello)?;
         // PRISMITM-DFM: Log only redacted ServerHello metadata at TRACE when DfmProfile is active (R1).
-        #[cfg(feature = "dfm")]
+        #[cfg(all(feature = "dfm", feature = "logging"))]
         if self.input.config.dfm_profile.is_some() {
             trace!(
                 "We got DFM ServerHello (legacy_version={:?}, selected_version={:?}, cipher_suite={:?}, session_id_len={})",
@@ -859,7 +862,7 @@ impl State<ClientConnectionData> for ExpectServerHello {
         } else {
             trace!("We got ServerHello {server_hello:#?}");
         }
-        #[cfg(not(feature = "dfm"))]
+        #[cfg(not(all(feature = "dfm", feature = "logging")))]
         trace!("We got ServerHello {server_hello:#?}");
 
         use crate::ProtocolVersion::{TLSv1_2, TLSv1_3};
@@ -1145,30 +1148,15 @@ impl State<ClientConnectionData> for ExpectServerHello {
         match suite {
             SupportedCipherSuite::Tls13(suite) => {
                 // PRISMITM-DFM: Pass typed OfferedKeyShares without unwrap/expect (R11).
-                let key_shares = {
-                    #[cfg(feature = "dfm")]
-                    if self.input.config.dfm_profile.is_some() {
-                        tls13::OfferedKeyShares::Dfm(self.dfm_key_shares)
-                    } else {
-                        let Some(ks) = self.offered_key_share else {
-                            return Err(cx.common.send_fatal_alert(
-                                AlertDescription::InternalError,
-                                Error::General("missing TLS 1.3 key share".into()),
-                            ));
-                        };
-                        tls13::OfferedKeyShares::Single(ks)
-                    }
-                    #[cfg(not(feature = "dfm"))]
-                    {
-                        let Some(ks) = self.offered_key_share else {
-                            return Err(cx.common.send_fatal_alert(
-                                AlertDescription::InternalError,
-                                Error::General("missing TLS 1.3 key share".into()),
-                            ));
-                        };
-                        tls13::OfferedKeyShares::Single(ks)
-                    }
+                #[cfg(feature = "dfm")]
+                let key_shares = if self.input.config.dfm_profile.is_some() {
+                    tls13::OfferedKeyShares::Dfm(self.dfm_key_shares)
+                } else {
+                    tls13::OfferedKeyShares::Upstream(self.key_shares)
                 };
+                #[cfg(not(feature = "dfm"))]
+                let key_shares = tls13::OfferedKeyShares::Upstream(self.key_shares);
+
                 tls13::handle_server_hello(
                     cx,
                     server_hello,
@@ -1214,7 +1202,7 @@ impl ExpectServerHelloOrHelloRetryRequest {
             HandshakePayload::HelloRetryRequest
         )?;
         // PRISMITM-DFM: Log only redacted HRR metadata at TRACE when DfmProfile is active (R1).
-        #[cfg(feature = "dfm")]
+        #[cfg(all(feature = "dfm", feature = "logging"))]
         if self
             .next
             .input
@@ -1233,7 +1221,7 @@ impl ExpectServerHelloOrHelloRetryRequest {
         } else {
             trace!("Got HRR {hrr:?}");
         }
-        #[cfg(not(feature = "dfm"))]
+        #[cfg(not(all(feature = "dfm", feature = "logging")))]
         trace!("Got HRR {hrr:?}");
 
         cx.common.check_aligned_handshake()?;
@@ -1429,23 +1417,17 @@ impl ExpectServerHelloOrHelloRetryRequest {
                 hrr_changed_group,
             );
         }
-
-        // We always send a key share when TLS 1.3 is enabled.
-        let offered_key_share = self.next.offered_key_share.unwrap();
-
         // A retry request is illegal if it contains no cookie and asks for
         // retry of a group we already sent.
         let config = &self.next.input.config;
 
         if let (None, Some(req_group)) = (&hrr.cookie, hrr.key_share) {
-            let offered_hybrid = offered_key_share
-                .hybrid_component()
-                .and_then(|(group_name, _)| {
-                    config.find_kx_group(group_name, ProtocolVersion::TLSv1_3)
-                })
-                .map(|skxg| skxg.name());
-
-            if req_group == offered_key_share.group() || Some(req_group) == offered_hybrid {
+            if self
+                .next
+                .key_shares
+                .as_ref()
+                .is_some_and(|shares| shares.offers(req_group))
+            {
                 return Err({
                     cx.common.send_fatal_alert(
                         AlertDescription::IllegalParameter,
@@ -1539,20 +1521,18 @@ impl ExpectServerHelloOrHelloRetryRequest {
         cx.common.handshake_kind = Some(HandshakeKind::FullWithHelloRetryRequest);
 
         // If we offered ECH, we need to confirm that the server accepted it.
-        match (self.next.ech_state.as_ref(), cs.tls13()) {
-            // If the server did not confirm, then note the new ECH status but
-            // continue the handshake. We will abort with an ECH required error
-            // at the end.
-            (Some(ech_state), Some(tls13_cs))
-                if !ech_state.confirm_hrr_acceptance(hrr, tls13_cs, cx.common)? =>
-            {
-                cx.data.ech_status = EchStatus::Rejected
-            }
-            (Some(_), None) => {
+        if let Some(ech_state) = self.next.ech_state.as_mut() {
+            let Some(tls13_cs) = cs.tls13() else {
                 unreachable!("ECH state should only be set when TLS 1.3 was negotiated")
+            };
+
+            if !ech_state.confirm_hrr_acceptance(hrr, tls13_cs, cx.common)? {
+                // If the server did not confirm, then note the new ECH status but
+                // continue the handshake. We will abort with an ECH required error
+                // at the end.
+                cx.data.ech_status = EchStatus::Rejected;
             }
-            _ => {}
-        };
+        }
 
         // This is the draft19 change where the transcript became a tree
         let transcript = self
@@ -1573,8 +1553,8 @@ impl ExpectServerHelloOrHelloRetryRequest {
             cx.data.early_data.rejected();
         }
 
-        let key_share = match hrr.key_share {
-            Some(group) if group != offered_key_share.group() => {
+        let key_shares = match hrr.key_share {
+            Some(group) => {
                 let Some(skxg) = config.find_kx_group(group, ProtocolVersion::TLSv1_3) else {
                     return Err(cx.common.send_fatal_alert(
                         AlertDescription::IllegalParameter,
@@ -1582,16 +1562,15 @@ impl ExpectServerHelloOrHelloRetryRequest {
                     ));
                 };
 
-                cx.common.kx_state = KxState::Start(skxg);
-                skxg.start()?
+                Some(tls13::KeyShares::single(skxg)?)
             }
-            _ => offered_key_share,
+            None => self.next.key_shares,
         };
 
         emit_client_hello_for_retry(
             transcript_buffer,
             Some(hrr),
-            Some(key_share),
+            key_shares,
             self.extra_exts,
             Some(cs),
             self.next.input,

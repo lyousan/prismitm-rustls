@@ -136,6 +136,7 @@ fn a01_a02_chrome_159_synthetic_golden_vector_direct_and_forced_hrr_to_finished(
     assert_bidirectional_app_data(&mut client, &mut server);
 
     // 2. Forced HRR to Finished (server only supports secp256r1 -> HRR -> CH2 -> Finished).
+    #[allow(deprecated)]
     let p256_server_provider = CryptoProvider {
         kx_groups: vec![kx_group::SECP256R1],
         ..crate::crypto::ring::default_provider()

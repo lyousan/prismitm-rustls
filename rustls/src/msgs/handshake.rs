@@ -1314,6 +1314,7 @@ impl ServerExtensions<'_> {
             early_data_ack,
             ticket_request,
             encrypted_client_hello_ack,
+            // PRISMITM-DFM: Preserve RFC 8449 record_size_limit in into_owned (#39).
             record_size_limit,
             unknown_extensions,
         }
@@ -1507,6 +1508,7 @@ impl HelloRetryRequestExtensions<'_> {
             supported_versions,
             encrypted_client_hello,
             order,
+            // PRISMITM-DFM: Preserve deferred RFC 8449 ext 28 presence flag in into_owned (#39).
             #[cfg(feature = "dfm")]
             has_record_size_limit,
         } = self;
@@ -1516,6 +1518,7 @@ impl HelloRetryRequestExtensions<'_> {
             supported_versions,
             encrypted_client_hello: encrypted_client_hello.map(|x| x.into_owned()),
             order,
+            // PRISMITM-DFM: Preserve deferred RFC 8449 ext 28 presence flag in into_owned (#39).
             #[cfg(feature = "dfm")]
             has_record_size_limit,
         }
@@ -1794,6 +1797,7 @@ impl CertificateExtensions<'_> {
     fn into_owned(self) -> CertificateExtensions<'static> {
         CertificateExtensions {
             status: self.status.map(|s| s.into_owned()),
+            // PRISMITM-DFM: Preserve deferred RFC 8449 ext 28 presence flag in into_owned (#39).
             #[cfg(feature = "dfm")]
             has_record_size_limit: self.has_record_size_limit,
         }
@@ -2608,7 +2612,8 @@ impl Codec<'_> for NewSessionTicketPayloadTls13 {
 /// Only supports OCSP
 #[derive(Clone, Debug)]
 pub(crate) struct CertificateStatus<'a> {
-    pub(crate) ocsp_response: PayloadU24<'a>,
+    /// `opaque OCSPResponse<1..2^24-1>;`
+    pub(crate) ocsp_response: PayloadU24<'a, NonEmpty>,
 }
 
 impl<'a> Codec<'a> for CertificateStatus<'a> {
@@ -2632,7 +2637,7 @@ impl<'a> Codec<'a> for CertificateStatus<'a> {
 impl<'a> CertificateStatus<'a> {
     pub(crate) fn new(ocsp: &'a [u8]) -> Self {
         CertificateStatus {
-            ocsp_response: PayloadU24(Payload::Borrowed(ocsp)),
+            ocsp_response: PayloadU24::from(Payload::Borrowed(ocsp)),
         }
     }
 
@@ -2685,7 +2690,7 @@ impl CompressedCertificatePayload<'_> {
         CompressedCertificatePayload {
             alg: self.alg,
             uncompressed_len: self.uncompressed_len,
-            compressed: PayloadU24(Payload::Borrowed(self.compressed.0.bytes())),
+            compressed: PayloadU24::from(Payload::Borrowed(self.compressed.0.bytes())),
         }
     }
 }

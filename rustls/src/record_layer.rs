@@ -21,6 +21,18 @@ enum DirectionState {
     Active,
 }
 
+// PRISMITM-DFM: Inbound RFC 8449 protected-record plaintext length tracking state.
+// Remains `Disabled` on all non-DFM connections and DFM connections that did not offer ext 28 (#30).
+#[cfg(feature = "dfm")]
+enum InboundRecordSizeLimit {
+    Disabled,
+    /// Client offered ext 28; track maximum decrypted record plaintext length until peer confirms
+    /// negotiation (enables checking TLS 1.3 EncryptedExtensions itself).
+    Pending { max_decrypted_len: usize },
+    /// Peer confirmed ext 28; enforce `limit` on every inbound protected record.
+    Enforced(usize),
+}
+
 /// Record layer that tracks decryption and encryption keys.
 pub(crate) struct RecordLayer {
     message_encrypter: Box<dyn MessageEncrypter>,
@@ -37,14 +49,14 @@ pub(crate) struct RecordLayer {
     // of message size this is allowed for.
     trial_decryption_len: Option<usize>,
 
-    // PRISMITM-DFM: Negotiated RFC 8449 inbound protected-record plaintext limit
-    // (TLS 1.2: TLSPlaintext.fragment; TLS 1.3: TLSInnerPlaintext incl. ContentType & padding).
+    // PRISMITM-DFM: Inbound RFC 8449 protected-record plaintext limit state
+    // (TLS 1.2: TLSPlaintext.fragment; TLS 1.3: TLSInnerPlaintext incl. ContentType & padding, #30).
     #[cfg(feature = "dfm")]
-    inbound_record_size_limit: Option<usize>,
-    // PRISMITM-DFM: Maximum protected-record plaintext length already decrypted on this connection
-    // (enables checking TLS 1.3 EncryptedExtensions itself once ext 28 negotiation is confirmed).
+    inbound_record_size_limit: InboundRecordSizeLimit,
+    // PRISMITM-DFM: Negotiated TLS 1.3 AEAD tag length for inbound inner-plaintext accounting,
+    // decoupled from the outbound `MessageEncrypter` (#30).
     #[cfg(feature = "dfm")]
-    max_decrypted_record_len: usize,
+    inbound_tls13_tag_len: Option<usize>,
 }
 
 impl RecordLayer {
@@ -60,11 +72,11 @@ impl RecordLayer {
             encrypt_state: DirectionState::Invalid,
             decrypt_state: DirectionState::Invalid,
             trial_decryption_len: None,
-            // PRISMITM-DFM: Inbound RFC 8449 limit starts unset until peer confirms negotiation.
+            // PRISMITM-DFM: Disabled unless a DFM client actually offers ext 28 (#30).
             #[cfg(feature = "dfm")]
-            inbound_record_size_limit: None,
+            inbound_record_size_limit: InboundRecordSizeLimit::Disabled,
             #[cfg(feature = "dfm")]
-            max_decrypted_record_len: 0,
+            inbound_tls13_tag_len: None,
         }
     }
 
@@ -100,34 +112,38 @@ impl RecordLayer {
             .decrypt(encr, self.read_seq)
         {
             Ok(plaintext) => {
-                // PRISMITM-DFM: Track and enforce RFC 8449 §4 inbound protected-record size limit.
+                // PRISMITM-DFM: Track and enforce RFC 8449 §4 inbound protected-record size limit
+                // strictly on DFM connections that offered ext 28, without querying outbound encrypter (#30).
                 #[cfg(feature = "dfm")]
-                {
+                if !matches!(
+                    self.inbound_record_size_limit,
+                    InboundRecordSizeLimit::Disabled
+                ) {
                     let record_plaintext_len = if plaintext.version == ProtocolVersion::TLSv1_3 {
                         let min_inner = plaintext
                             .payload
                             .len()
                             .saturating_add(1);
-                        if self.encrypt_state == DirectionState::Active {
-                            let tag_len = self
-                                .message_encrypter
-                                .encrypted_payload_len(0)
-                                .saturating_sub(1);
-                            encrypted_len
+                        match self.inbound_tls13_tag_len {
+                            Some(tag_len) => encrypted_len
                                 .saturating_sub(tag_len)
-                                .max(min_inner)
-                        } else {
-                            min_inner
+                                .max(min_inner),
+                            None => min_inner,
                         }
                     } else {
                         plaintext.payload.len()
                     };
-                    if record_plaintext_len > self.max_decrypted_record_len {
-                        self.max_decrypted_record_len = record_plaintext_len;
-                    }
-                    if let Some(limit) = self.inbound_record_size_limit {
-                        if record_plaintext_len > limit {
-                            return Err(Error::PeerSentOversizedRecord);
+                    match &mut self.inbound_record_size_limit {
+                        InboundRecordSizeLimit::Disabled => {}
+                        InboundRecordSizeLimit::Pending { max_decrypted_len } => {
+                            if record_plaintext_len > *max_decrypted_len {
+                                *max_decrypted_len = record_plaintext_len;
+                            }
+                        }
+                        InboundRecordSizeLimit::Enforced(limit) => {
+                            if record_plaintext_len > *limit {
+                                return Err(Error::PeerSentOversizedRecord);
+                            }
                         }
                     }
                 }
@@ -236,14 +252,39 @@ impl RecordLayer {
         self.trial_decryption_len = None;
     }
 
+    // PRISMITM-DFM: Enable pre-negotiation inbound record-size tracking strictly when a DFM
+    // client emits RFC 8449 ext 28 (#30).
+    #[cfg(feature = "dfm")]
+    pub(crate) fn enable_inbound_record_size_limit_tracking(&mut self) {
+        if matches!(
+            self.inbound_record_size_limit,
+            InboundRecordSizeLimit::Disabled
+        ) {
+            self.inbound_record_size_limit = InboundRecordSizeLimit::Pending {
+                max_decrypted_len: 0,
+            };
+        }
+    }
+
+    // PRISMITM-DFM: Record negotiated TLS 1.3 AEAD tag length directly from the suite so
+    // inbound RFC 8449 accounting never queries the outbound `MessageEncrypter` (#30).
+    #[cfg(feature = "dfm")]
+    pub(crate) fn set_inbound_tls13_tag_len(&mut self, tag_len: Option<usize>) {
+        self.inbound_tls13_tag_len = tag_len;
+    }
+
     // PRISMITM-DFM: Activate RFC 8449 §4 inbound protected-record limit once server confirms
     // negotiation, rejecting if an already-decrypted protected record (e.g. TLS 1.3 EE) violated it.
     #[cfg(feature = "dfm")]
     pub(crate) fn set_inbound_record_size_limit(&mut self, limit: usize) -> Result<(), Error> {
-        if self.max_decrypted_record_len > limit {
-            return Err(Error::PeerSentOversizedRecord);
+        if let InboundRecordSizeLimit::Pending { max_decrypted_len } =
+            self.inbound_record_size_limit
+        {
+            if max_decrypted_len > limit {
+                return Err(Error::PeerSentOversizedRecord);
+            }
         }
-        self.inbound_record_size_limit = Some(limit);
+        self.inbound_record_size_limit = InboundRecordSizeLimit::Enforced(limit);
         Ok(())
     }
 
@@ -257,8 +298,8 @@ impl RecordLayer {
     /// "the next message processed by `encrypt_outgoing`"
     pub(crate) fn pre_encrypt_action(&self, add: u64) -> PreEncryptAction {
         match self.write_seq.saturating_add(add) {
-            v if v == self.write_seq_max => PreEncryptAction::RefreshOrClose,
             SEQ_HARD_LIMIT.. => PreEncryptAction::Refuse,
+            v if v >= self.write_seq_max => PreEncryptAction::RefreshOrClose,
             _ => PreEncryptAction::Nothing,
         }
     }
@@ -333,6 +374,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pre_encrypt_action_checks_limits() {
+        let action = |write_seq_max, write_seq, add| {
+            let mut record_layer = RecordLayer::new();
+            record_layer.write_seq_max = write_seq_max;
+            record_layer.write_seq = write_seq;
+            record_layer.pre_encrypt_action(add)
+        };
+
+        assert_eq!(action(10, 8, 1), PreEncryptAction::Nothing);
+        assert_eq!(action(10, 8, 2), PreEncryptAction::RefreshOrClose);
+        assert_eq!(action(10, 11, 0), PreEncryptAction::RefreshOrClose);
+        assert_eq!(
+            action(SEQ_SOFT_LIMIT, SEQ_HARD_LIMIT - 1, 0),
+            PreEncryptAction::RefreshOrClose
+        );
+        assert_eq!(
+            action(SEQ_SOFT_LIMIT, SEQ_HARD_LIMIT - 1, 1),
+            PreEncryptAction::Refuse
+        );
+    }
+
+    #[test]
     fn test_has_decrypted() {
         use crate::{ContentType, ProtocolVersion};
 
@@ -391,5 +454,90 @@ mod tests {
         assert!(matches!(record_layer.decrypt_state, DirectionState::Active));
         assert_eq!(record_layer.read_seq, 0);
         assert!(record_layer.has_decrypted());
+    }
+
+    // PRISMITM-DFM: Verify inbound RSL tracking stays disabled until explicitly enabled and
+    // accounts for TLS 1.3 inner padding without consulting the outbound encrypter (#30).
+    #[cfg(feature = "dfm")]
+    #[test]
+    fn dfm_inbound_rsl_scoped_and_decoupled_from_outbound_encrypter() {
+        use alloc::vec;
+
+        use crate::{ContentType, ProtocolVersion};
+
+        struct FakeTls13PaddedDecrypter {
+            content_len: usize,
+        }
+
+        impl MessageDecrypter for FakeTls13PaddedDecrypter {
+            fn decrypt<'a>(
+                &mut self,
+                m: InboundOpaqueMessage<'a>,
+                _: u64,
+            ) -> Result<InboundPlainMessage<'a>, Error> {
+                Ok(InboundPlainMessage {
+                    typ: ContentType::Handshake,
+                    version: ProtocolVersion::TLSv1_3,
+                    payload: &m.payload.into_inner()[..self.content_len],
+                })
+            }
+        }
+
+        // 1. Disabled by default: decrypting large records leaves tracking disabled.
+        let mut rl = RecordLayer::new();
+        rl.set_message_decrypter(Box::new(FakeTls13PaddedDecrypter { content_len: 10 }));
+        rl.set_inbound_tls13_tag_len(Some(16));
+        let mut buf = vec![0u8; 200];
+        rl.decrypt_incoming(InboundOpaqueMessage::new(
+            ContentType::ApplicationData,
+            ProtocolVersion::TLSv1_2,
+            &mut buf,
+        ))
+        .unwrap();
+        assert!(matches!(
+            rl.inbound_record_size_limit,
+            InboundRecordSizeLimit::Disabled
+        ));
+
+        // 2. Enabled (Pending) with no outbound encrypter installed (`encrypt_state == Invalid`):
+        // ciphertext len 81 - 16B tag = 65B TLSInnerPlaintext (even though unpadded content is 10B).
+        let mut rl = RecordLayer::new();
+        rl.enable_inbound_record_size_limit_tracking();
+        rl.set_message_decrypter(Box::new(FakeTls13PaddedDecrypter { content_len: 10 }));
+        rl.set_inbound_tls13_tag_len(Some(16));
+        assert!(!rl.is_encrypting());
+        let mut buf = vec![0u8; 81];
+        rl.decrypt_incoming(InboundOpaqueMessage::new(
+            ContentType::ApplicationData,
+            ProtocolVersion::TLSv1_2,
+            &mut buf,
+        ))
+        .unwrap();
+        assert_eq!(
+            rl.set_inbound_record_size_limit(64),
+            Err(Error::PeerSentOversizedRecord)
+        );
+        assert!(rl.set_inbound_record_size_limit(65).is_ok());
+
+        // 3. Enforced(65): 65B inner accepted, 66B inner rejected.
+        let mut ok_buf = vec![0u8; 81];
+        assert!(
+            rl.decrypt_incoming(InboundOpaqueMessage::new(
+                ContentType::ApplicationData,
+                ProtocolVersion::TLSv1_2,
+                &mut ok_buf,
+            ))
+            .is_ok()
+        );
+        let mut bad_buf = vec![0u8; 82];
+        assert_eq!(
+            rl.decrypt_incoming(InboundOpaqueMessage::new(
+                ContentType::ApplicationData,
+                ProtocolVersion::TLSv1_2,
+                &mut bad_buf,
+            ))
+            .err(),
+            Some(Error::PeerSentOversizedRecord)
+        );
     }
 }

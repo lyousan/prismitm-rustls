@@ -211,6 +211,8 @@ impl KernelConnection<ClientConnectionData> {
     /// - The provided payload is not a valid `new_session_ticket` payload or has
     ///   extra unparsed trailing data.
     /// - An error occurs while the connection updates the session ticket store.
+    /// - When a `DfmProfile` is active (`dfm` feature), tickets are not stored (DFM connections
+    ///   remain stateless) and a misplaced RFC 8449 `record_size_limit` extension is rejected.
     ///
     /// [0]: https://datatracker.ietf.org/doc/html/rfc8446#section-4
     pub fn handle_new_session_ticket(&mut self, payload: &[u8]) -> Result<(), Error> {
@@ -229,6 +231,8 @@ impl KernelConnection<ClientConnectionData> {
             protocol: self.protocol,
             quic: &self.quic,
         };
+        // PRISMITM-DFM: `handle_new_session_ticket` enforces DFM statelessness and rejects
+        // misplaced RFC 8449 ext 28 inside `ExpectTraffic::handle_new_ticket_impl` (#37).
         self.state
             .handle_new_session_ticket(&mut cx, &nst)
     }

@@ -427,25 +427,25 @@ pub(super) fn build_exact_len_cert_chain_and_ocsp(
             certs
                 .iter()
                 .chain(core::iter::once(&inter)),
-            Some(&[]),
+            Some(&[0x5a]),
         )
         .get_encoding()
         .len();
-        if next_len + 16 <= target_len {
+        if next_len + 15 <= target_len {
             certs.push(inter.clone());
         } else {
             break;
         }
     }
-    let base_with_empty_ocsp =
-        crate::msgs::handshake::CertificatePayloadTls13::new(certs.iter(), Some(&[]))
+    let base_with_1b_ocsp =
+        crate::msgs::handshake::CertificatePayloadTls13::new(certs.iter(), Some(&[0x5a]))
             .get_encoding()
             .len();
     assert!(
-        target_len >= base_with_empty_ocsp,
-        "target_len {target_len} smaller than base {base_with_empty_ocsp}"
+        target_len >= base_with_1b_ocsp,
+        "target_len {target_len} smaller than base {base_with_1b_ocsp}"
     );
-    let ocsp = vec![0x5a; target_len - base_with_empty_ocsp];
+    let ocsp = vec![0x5a; target_len - base_with_1b_ocsp + 1];
     let actual_len =
         crate::msgs::handshake::CertificatePayloadTls13::new(certs.iter(), Some(&ocsp))
             .get_encoding()

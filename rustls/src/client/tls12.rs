@@ -410,7 +410,7 @@ impl State<ClientConnectionData> for ExpectCertificateStatus<'_> {
         .into_inner();
 
         // PRISMITM-DFM: Log only redacted OCSP response length when DfmProfile is active (R1).
-        #[cfg(feature = "dfm")]
+        #[cfg(all(feature = "dfm", feature = "logging"))]
         if self.config.dfm_profile.is_some() {
             trace!(
                 "Server stapled OCSP response (len={})",
@@ -422,7 +422,7 @@ impl State<ClientConnectionData> for ExpectCertificateStatus<'_> {
                 server_cert_ocsp_response
             );
         }
-        #[cfg(not(feature = "dfm"))]
+        #[cfg(not(all(feature = "dfm", feature = "logging")))]
         trace!(
             "Server stapled OCSP response is {:?}",
             server_cert_ocsp_response
@@ -511,7 +511,7 @@ impl State<ClientConnectionData> for ExpectServerKx<'_> {
                 }
                 ServerKeyExchangeParams::Dh(dhe) => {
                     // PRISMITM-DFM: Log only redacted DHE parameter lengths when DfmProfile is active (R1).
-                    #[cfg(feature = "dfm")]
+                    #[cfg(all(feature = "dfm", feature = "logging"))]
                     if self.config.dfm_profile.is_some() {
                         debug!(
                             "DHE params (p_len={}, g_len={})",
@@ -521,7 +521,7 @@ impl State<ClientConnectionData> for ExpectServerKx<'_> {
                     } else {
                         debug!("DHE params are p = {:?}, g = {:?}", dhe.dh_p, dhe.dh_g);
                     }
-                    #[cfg(not(feature = "dfm"))]
+                    #[cfg(not(all(feature = "dfm", feature = "logging")))]
                     debug!("DHE params are p = {:?}, g = {:?}", dhe.dh_p, dhe.dh_g);
                 }
             }
@@ -786,7 +786,7 @@ impl State<ClientConnectionData> for ExpectCertificateRequest<'_> {
         )?;
         self.transcript.add_message(&m);
         // PRISMITM-DFM: Log only redacted CertificateRequest metadata when DfmProfile is active (R1).
-        #[cfg(feature = "dfm")]
+        #[cfg(all(feature = "dfm", feature = "logging"))]
         if self.config.dfm_profile.is_some() {
             debug!(
                 "Got DFM CertificateRequest (certtypes={}, sigschemes={}, canames={})",
@@ -797,7 +797,7 @@ impl State<ClientConnectionData> for ExpectCertificateRequest<'_> {
         } else {
             debug!("Got CertificateRequest {certreq:?}");
         }
-        #[cfg(not(feature = "dfm"))]
+        #[cfg(not(all(feature = "dfm", feature = "logging")))]
         debug!("Got CertificateRequest {certreq:?}");
 
         // The RFC jovially describes the design here as 'somewhat complicated'
@@ -806,6 +806,15 @@ impl State<ClientConnectionData> for ExpectCertificateRequest<'_> {
         // We ignore certreq.certtypes as a result, since the information it contains
         // is entirely duplicated in certreq.sigschemes.
 
+        // Filter out signature schemes that don't have an associated `SignatureAlgorithm`;
+        // we use this to select only signature schemes that are allowed on 1.2.
+        let signature_schemes = certreq
+            .sigschemes
+            .iter()
+            .copied()
+            .filter(|scheme| scheme.algorithm().is_some())
+            .collect::<Vec<_>>();
+
         const NO_CONTEXT: Option<Vec<u8>> = None; // TLS 1.2 doesn't use a context.
         let no_compression = None; // or compression
         let client_auth = ClientAuthDetails::resolve(
@@ -813,7 +822,7 @@ impl State<ClientConnectionData> for ExpectCertificateRequest<'_> {
                 .client_auth_cert_resolver
                 .as_ref(),
             Some(&certreq.canames),
-            &certreq.sigschemes,
+            &signature_schemes,
             NO_CONTEXT,
             no_compression,
         );
@@ -895,7 +904,7 @@ impl State<ClientConnectionData> for ExpectServerDone<'_> {
         cx.common.check_aligned_handshake()?;
 
         // PRISMITM-DFM: Log only redacted server cert chain metadata when DfmProfile is active (R1).
-        #[cfg(feature = "dfm")]
+        #[cfg(all(feature = "dfm", feature = "logging"))]
         if st.config.dfm_profile.is_some() {
             trace!(
                 "Server cert chain (certs={})",
@@ -904,7 +913,7 @@ impl State<ClientConnectionData> for ExpectServerDone<'_> {
         } else {
             trace!("Server cert is {:?}", st.server_cert.cert_chain);
         }
-        #[cfg(not(feature = "dfm"))]
+        #[cfg(not(all(feature = "dfm", feature = "logging")))]
         trace!("Server cert is {:?}", st.server_cert.cert_chain);
         debug!("Server DNS name is {:?}", st.server_name);
 
@@ -950,11 +959,6 @@ impl State<ClientConnectionData> for ExpectServerDone<'_> {
         // Build up the contents of the signed message.
         // It's ClientHello.random || ServerHello.random || ServerKeyExchange.params
         let sig_verified = {
-            let mut message = Vec::new();
-            message.extend_from_slice(&st.randoms.client);
-            message.extend_from_slice(&st.randoms.server);
-            message.extend_from_slice(&st.server_kx.kx_params);
-
             // Check the signature is compatible with the ciphersuite.
             let sig = &st.server_kx.kx_sig;
             // PRISMITM-DFM: Enforce SKE signature scheme was both actually offered in CH1
@@ -977,15 +981,28 @@ impl State<ClientConnectionData> for ExpectServerDone<'_> {
                     ));
                 }
             }
-            if !SupportedCipherSuite::from(suite)
-                .usable_for_signature_algorithm(sig.scheme.algorithm())
-            {
+            let Some(sig_alg) = sig.scheme.algorithm() else {
+                return Err(cx.common.send_fatal_alert(
+                    AlertDescription::IllegalParameter,
+                    PeerMisbehaved::SignedKxWithWrongAlgorithm,
+                ));
+            };
+
+            let mut message = Vec::new();
+            message.extend_from_slice(&st.randoms.client);
+            message.extend_from_slice(&st.randoms.server);
+            message.extend_from_slice(&st.server_kx.kx_params);
+
+            if !SupportedCipherSuite::from(suite).usable_for_signature_algorithm(sig_alg) {
                 warn!(
                     "peer signed kx with wrong algorithm (got {:?} expect {:?})",
                     sig.scheme.algorithm(),
                     suite.sign
                 );
-                return Err(PeerMisbehaved::SignedKxWithWrongAlgorithm.into());
+                return Err(cx.common.send_fatal_alert(
+                    AlertDescription::IllegalParameter,
+                    PeerMisbehaved::SignedKxWithWrongAlgorithm,
+                ));
             }
 
             st.config

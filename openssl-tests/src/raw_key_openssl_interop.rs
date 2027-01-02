@@ -48,7 +48,9 @@ mod client {
             client_private_key,
         ));
 
-        ClientConfig::builder_with_protocol_versions(&[&TLS13])
+        ClientConfig::builder_with_provider(Arc::new(provider::default_provider()))
+            .with_protocol_versions(&[&TLS13])
+            .unwrap()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(SimpleRpkServerCertVerifier::new(vec![
                 server_raw_key,
@@ -196,7 +198,9 @@ mod server {
         let client_cert_verifier = Arc::new(SimpleRpkClientCertVerifier::new(vec![client_raw_key]));
         let server_cert_resolver = Arc::new(AlwaysResolvesServerRawPublicKeys::new(certified_key));
 
-        ServerConfig::builder_with_protocol_versions(&[&TLS13])
+        ServerConfig::builder_with_provider(Arc::new(provider::default_provider()))
+            .with_protocol_versions(&[&TLS13])
+            .unwrap()
             .with_client_cert_verifier(client_cert_verifier)
             .with_cert_resolver(server_cert_resolver)
     }
@@ -315,9 +319,11 @@ mod tests {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::process::{Command, Stdio};
+    use std::sync::Arc;
     use std::sync::mpsc::channel;
     use std::thread;
 
+    use rustls::crypto::aws_lc_rs::default_provider;
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
@@ -392,7 +398,9 @@ mod tests {
             .map(|cert| cert.unwrap())
             .collect();
         let private_key = PrivateKeyDer::from_pem_file(private_key_file).unwrap();
-        let config = rustls::ServerConfig::builder()
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(certs, private_key)
             .unwrap();
